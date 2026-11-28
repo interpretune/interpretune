@@ -19,6 +19,10 @@ Runs of ``core_analysis_loop``:
 The step records its output with ``log_analysis``, so each run's ``analysis_metrics`` (per epoch) are recorded too:
 every rank's equal the one-process run's, although each rank analyzed only its own batches.
 
+With ``--shard-size 2`` on four ranks the placement is HSDP: each replica's layer is sharded across two ranks, which
+form a lockstep group taking one share (three batches and two), and every forward pass all-gathers within the group,
+so a group whose ranks took different batches, or a broadcast across groups, would wait forever.
+
 Writes ``<out_dir>/rank<rank>.json``.
 """
 
@@ -93,6 +97,7 @@ def _rows(store) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--shard-size", type=int, default=1, help="ranks each replica is sharded across (HSDP)")
     args = parser.parse_args()
 
     from datasets import Features, Sequence, Value
@@ -103,7 +108,7 @@ def main() -> None:
 
     features = Features({"examples": Sequence(Value("int64")), "out": Value("float64"), "batch_idx": Value("int64")})
     analysis.dataset_features_and_format = lambda module, kwargs: (features, {}, kwargs)
-    run = resolve_placement("ddp")
+    run = resolve_placement("ddp", shard_size=args.shard_size, shard_lockstep=True)
     assert run is not None
     init_process_group(run)
     out_dir = Path(args.out_dir)
@@ -112,11 +117,20 @@ def main() -> None:
     module = _Module(root / "ordered")
     reference_weights = {k: v.detach().clone() for k, v in module.state_dict().items()}
     place_module(module, run, fsdp_plan={"net": {}})  # its own unit: the step calls it directly, not the root
-    record: dict = {"param_types": sorted({type(p.data).__name__ for p in module.parameters()})}
+    record: dict = {
+        "param_types": sorted({type(p.data).__name__ for p in module.parameters()}),
+        "mesh_shape": list(run.mesh.shape),
+        "data_index": run.data_index,
+        "lockstep_size": run.lockstep_size,
+        "local_weight_rows": int(module.net.weight.to_local().shape[0]),  # pyright: ignore[reportAttributeAccessIssue]
+    }
     store = analysis.core_analysis_loop(module, _DataModule(shuffle=False), dist_run=run)
     record["ordered"] = _rows(store)
     record["ordered_metrics"] = module.analysis_metrics
-    record["share_dirs_left"] = sorted(p.name for p in (root / "ordered").iterdir() if ".share" in p.name)
+    # a lockstep group's other ranks write no share, so they may create no directory at all
+    ordered_dir = root / "ordered"
+    left = ordered_dir.iterdir() if ordered_dir.exists() else ()
+    record["share_dirs_left"] = sorted(p.name for p in left if ".share" in p.name)
     if run.rank == 0:
         reference = _Module(root / "reference")
         reference.load_state_dict(reference_weights)

@@ -677,24 +677,26 @@ def _leader(dist_run: DistributedRun) -> int:
 
 
 def _require_supported_groups(dist_run: DistributedRun) -> None:
-    """One lockstep group of every rank (``tp``), or one rank per data share (``ddp``): not groups of several ranks
-    that each take a share, which FSDP2 shard dimensions above one would make."""
-    if dist_run.lockstep_size not in (1, dist_run.world_size):
+    """One lockstep group of every rank (``tp``), one rank per data share (``ddp``), or one group per data share
+    whose ranks shard its replica (``ddp`` with ``fsdp_shard_size``): never several groups that do not each take a
+    share."""
+    if dist_run.lockstep_size * dist_run.data_shares != dist_run.world_size:
         raise NotImplementedError(
-            f"The analysis runner places one lockstep group ('tp') or one rank per data share ('ddp'), not"
-            f" {dist_run.data_shares} groups of {dist_run.lockstep_size} ranks ({dist_run.placement!r})."
+            f"The analysis runner places lockstep groups that each take a data share, not {dist_run.data_shares}"
+            f" shares over groups of {dist_run.lockstep_size} of {dist_run.world_size} ranks ({dist_run.placement!r})."
         )
 
 
 def _broadcast_flag(value: int, dist_run: DistributedRun) -> int:
-    """``value`` from the leader, on every rank.
+    """``value`` from the leader, on every rank of its lockstep group.
 
-    A CPU tensor, so a ``cpu:gloo,cuda:nccl`` group sends it by gloo.
+    A CPU tensor, so a ``cpu:gloo,cuda:nccl`` group sends it by gloo. Each group broadcasts over its own process group
+    (:attr:`DistributedRun.lockstep_group`), since groups whose leaders differ cannot share one broadcast.
     """
     import torch.distributed as dist
 
     flag = torch.tensor([value], dtype=torch.long)
-    dist.broadcast(flag, src=_leader(dist_run))
+    dist.broadcast(flag, src=_leader(dist_run), group=dist_run.lockstep_group)
     return int(flag.item())
 
 
@@ -790,15 +792,18 @@ def _merge_shares(
     import torch.distributed as dist
     from datasets import concatenate_datasets, load_from_disk
 
-    assert dataset is not None
     share_dir = save_dir.with_name(f"{save_dir.name}.share{dist_run.data_index}")
-    dataset.save_to_disk(share_dir)
+    # only a lockstep group's writing rank holds its share; the group's other ranks computed the same rows
+    if dist_run.writes_outputs:
+        assert dataset is not None
+        dataset.save_to_disk(share_dir)
     # a manual analysis step never calls the configured op, so it records nothing and nothing is replayed
     replaying = plan is not None and plan.replay_op is not None and bool(plan.recorded)
     recorded = plan.recorded if replaying and plan is not None else {}
     reports: list[Any] = [None] * dist_run.world_size
-    dist.all_gather_object(reports, (str(share_dir), share_log.batches, recorded))
+    dist.all_gather_object(reports, (str(share_dir), share_log.batches, recorded) if dist_run.writes_outputs else None)
     if dist_run.rank == 0:
+        reports = [report for report in reports if report is not None]
         shares = [load_from_disk(path) for path, _, _ in reports]
         assert all(isinstance(share, Dataset) for share in shares)
         laid = concatenate_datasets(shares)  # pyright: ignore[reportArgumentType]  # Datasets, checked above
@@ -811,7 +816,8 @@ def _merge_shares(
     dist.barrier()
     merged = load_from_disk(shared[0])
     assert isinstance(merged, Dataset)
-    shutil.rmtree(share_dir, ignore_errors=True)
+    if dist_run.writes_outputs:
+        shutil.rmtree(share_dir, ignore_errors=True)
     return merged.with_format("interpretune", **it_format_kwargs)
 
 
@@ -980,6 +986,9 @@ class AnalysisRunner(SessionRunner):
 
     # Narrowed from the base runner: __init__ only ever stores an AnalysisRunnerCfg here.
     run_cfg: AnalysisRunnerCfg
+    # a replica's shard ranks (`fsdp_shard_size`) take the same batches: a step makes data-dependent numbers of calls,
+    # so ranks whose FSDP2 all-gathers must match cannot take different batches
+    shard_lockstep = True
 
     def __init__(self, run_cfg: AnalysisRunnerCfg | dict[str, Any], *args: Any, **kwargs: Any) -> None:
         run_cfg = run_cfg if isinstance(run_cfg, AnalysisRunnerCfg) else AnalysisRunnerCfg(**run_cfg)

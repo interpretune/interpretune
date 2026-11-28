@@ -209,6 +209,11 @@ class SessionRunnerCfg:
     # `fully_shard` kwargs every planned unit takes unless its entry overrides them; all but `act_ckpt` also apply to
     # the module itself
     fsdp_default_kwargs: Mapping[str, Any] | None = None
+    # under 'ddp', how many ranks each replica is sharded across: the size of the `(replicate, shard)` mesh's shard
+    # dimension, which must divide the ranks. One (the default) is pure replication; more is HSDP. The core loops give
+    # every rank its own data either way; the analysis runner gives a replica's ranks the same batches, which they
+    # compute together, and one share of the dataset per replica
+    fsdp_shard_size: int = 1
     # the layers 'tp' splits across ranks, in finetuning-scheduler's tensor-parallel plan grammar
     # (`finetuning_scheduler.strategies.plan.parallelize_model`): the same keys as `fsdp_plan`, each mapped to a
     # parallel style (`{'style': 'colwise'}`, `'rowwise'`, `'sequence'`, `'prepare_input'`, ...) and its layouts.
@@ -266,6 +271,13 @@ class SessionRunnerCfg:
                 "`fsdp_plan` and `fsdp_default_kwargs` shard the module across data-parallel ranks, but the placement"
                 " is 'tp', which splits the layers `tp_plan` selects instead. Drop them, or use 'fsdp2'."
             )
+        if self.fsdp_shard_size != 1 and self.placement != "ddp":
+            raise MisconfigurationException(
+                f"`fsdp_shard_size` shards each replica of placement 'ddp' across that many ranks (HSDP), but the"
+                f" placement is '{self.placement}'. Set `placement` to 'ddp', or drop it."
+            )
+        if self.fsdp_shard_size < 1:
+            raise MisconfigurationException(f"`fsdp_shard_size` must be at least 1, got {self.fsdp_shard_size}.")
         if self.shard_latents and self.placement != "tp":
             raise MisconfigurationException(
                 f"`shard_latents` shards latent models across the ranks of placement 'tp', but the placement is"

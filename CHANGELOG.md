@@ -55,6 +55,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/). 
 
 ### Added
 
+- `fsdp_shard_size` (`SessionRunnerCfg`, and so the analysis runner) shards each `ddp` replica across that many ranks (HSDP over a `(replicate, shard)` mesh). The core loops give every rank its own data; the analysis runner makes each replica's shard ranks a lockstep group taking one share of the batch sequence, and merges the shares into the one-process store ([#803](https://github.com/interpretune/interpretune/issues/803))
+
 - `shard_latents` (`SessionRunnerCfg`, and so the analysis runner) shards the latent models a `tp` plan leaves whole across its ranks as FSDP2 storage: each per-layer circuit-tracer transcoder and each attached latent model is its own unit, gathered around every call that reads it and resharded after. Attribution graphs and feature interventions equal the unsharded run's, and tuning a sharded transcoder matches one process ([#803](https://github.com/interpretune/interpretune/issues/803))
 
 - A treatment's table-sourced values read the book's own unit tables (its `tables` section, venngram's `UnitTable`) for the stack the target sits in, so a book that carries the values a finder measured, with their provenance, applies with no `tables=` from the caller. A table the caller passes replaces the book's table of that name, and a value reading a table neither supplies is refused by name ([#905](https://github.com/interpretune/interpretune/issues/905))
