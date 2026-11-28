@@ -74,3 +74,11 @@ once, next to the code they describe, and linked here rather than duplicated:
   Backend Compatibility Matrix for the circuit-tracer replacement models.
 - {doc}`Framework-level adapters <framework_level_adapters>` for the core/lightning
   execution contexts.
+
+## See it run
+
+Tutorials in the {external+examples:doc}`examples gallery <gallery>` that use this page:
+
+- {external+examples:doc}`notebooks/quickstart/cpu_quickstart`: the core adapter alone, on CPU.
+- {external+examples:doc}`notebooks/saelens_adapter_example/saelens_adapter_example`: the SAELens adapter end to end.
+- {external+examples:doc}`notebooks/circuit_tracer_examples/circuit_tracer_adapter_example_basic`: the circuit-tracer adapter's attribution graphs.

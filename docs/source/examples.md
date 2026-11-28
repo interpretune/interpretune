@@ -14,6 +14,6 @@ uv pip install -e ".[examples]"                    # CPU quickstart, SAELens tut
 uv pip install -e ".[examples]" --group git-deps   # the circuit-tracer notebooks
 ```
 
-See {doc}`usage/developer_multi_repo_setup` for environment setup. New here? The CPU quickstart needs no GPU, token or
+See {doc}`usage/developer_multi_repo_setup` for environment setup. New here? The {external+examples:doc}`CPU quickstart <notebooks/quickstart/cpu_quickstart>` needs no GPU, token or
 gated weights, and the {doc}`adapter-selection guide <usage/adapter_selection_guide>` says which adapter combination
 fits your task.
