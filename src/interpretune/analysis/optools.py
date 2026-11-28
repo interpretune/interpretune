@@ -1147,21 +1147,21 @@ def resolve_gradient_sites(module: Any, sites: Any, *, sets: Any = None) -> list
     return list(selection.sites)
 
 
-def recipe_weight_equivalence(
+def treatment_weight_equivalence(
     module: Any,
     batch: Any,
-    recipe: Any,
+    treatment: Any,
     *,
     rtol: float = 1e-4,
     atol: float = 1e-5,
     op_name: str = "weight_equivalence_check",
 ) -> Any:
-    """Compare a recipe's weight form (per-neuron unit ops, or an output rejection) with its activation form on one
-    batch, through ``module``'s model backend.
+    """Compare a treatment's weight form (per-neuron unit ops, or an output rejection) with its activation form on
+    one batch, through ``module``'s model backend.
 
     The weight form (:func:`~interpretune.tuning.weights.weight_form`) is applied, the backend's plain forward runs,
-    and the form is taken back; then the recipe's activation form
-    (:func:`~interpretune.analysis.venngram.recipe_interventions`) runs through the backend's own intervention path,
+    and the form is taken back; then the treatment's activation form
+    (:func:`~interpretune.analysis.venngram.treatment_interventions`) runs through the backend's own intervention path,
     ``fwd_w_intervention``. The two logits are compared by
     :func:`~interpretune.tuning.weights.check_weight_equivalence`.
 
@@ -1172,8 +1172,8 @@ def recipe_weight_equivalence(
     Args:
         module: The module whose model runs.
         batch: The batch both forwards run on.
-        recipe: A ``venngram.treatment.Treatment``, or a document or reference
-            :func:`~interpretune.analysis.venngram.load_recipe` reads.
+        treatment: A ``venngram.treatment.Treatment``, or a document or reference
+            :func:`~interpretune.analysis.venngram.load_treatment` reads.
         rtol: Relative tolerance on the largest logit magnitude.
         atol: Absolute tolerance.
         op_name: The name refusals carry.
@@ -1182,8 +1182,8 @@ def recipe_weight_equivalence(
         An :class:`~interpretune.tuning.weights.EquivalenceResult`.
 
     Raises:
-        ValueError: For a recipe with no exact weight form, with the reason, before any forward runs (a token-scoped op,
-            another site, an op other than a unit ``scale`` or ``add`` with a dose at ``mlp.out``'s input or a
+        ValueError: For a treatment with no exact weight form, with the reason, before any forward runs (a token-scoped
+            op, another site, an op other than a unit ``scale`` or ``add`` with a dose at ``mlp.out``'s input or a
             whole-activation ``reject`` or ``project`` at its output, an ``add`` where ``mlp.out`` has no bias, or, for
             unit ops, a view that places no unit axis for ``mlp.out``, as when its component map records no
             ``layout``); and for a module with no model backend, or one not declaring ``INTERVENTION``.
@@ -1191,20 +1191,20 @@ def recipe_weight_equivalence(
             activation form needs.
     """
     from interpretune.analysis.backends import Capability, require_intervention_support
-    from interpretune.analysis.venngram import load_recipe, recipe_interventions
+    from interpretune.analysis.venngram import load_treatment, treatment_interventions
     from interpretune.tuning.weights import check_weight_equivalence, weight_form, weight_form_site_widths
 
     backend = require_model_backend(module)
     require_backend_capability(backend, Capability.INTERVENTION, op_name)
-    if not hasattr(recipe, "stages"):
-        recipe = load_recipe(recipe, module=module).recipe
+    if not hasattr(treatment, "stages"):
+        treatment = load_treatment(treatment, module=module).treatment
     try:
-        widths = weight_form_site_widths(module, recipe)
+        widths = weight_form_site_widths(module, treatment)
     except ValueError as err:
         raise ValueError(
-            f"{op_name}: recipe {recipe.name!r} has no exact weight form on {type(module).__name__}: {err}"
+            f"{op_name}: treatment {treatment.name!r} has no exact weight form on {type(module).__name__}: {err}"
         ) from err
-    payload = recipe_interventions(recipe, site_widths=widths)
+    payload = treatment_interventions(treatment, site_widths=widths)
     require_intervention_support(backend, payload, backend_name=type(backend).__name__)
     model = module.model
     applied: dict[str, Any] = {}
@@ -1224,7 +1224,7 @@ def recipe_weight_equivalence(
         return _ActivationForm()
 
     return check_weight_equivalence(
-        forward, lambda: weight_form(module, recipe), apply_activation_form, rtol=rtol, atol=atol
+        forward, lambda: weight_form(module, treatment), apply_activation_form, rtol=rtol, atol=atol
     )
 
 
@@ -1270,7 +1270,7 @@ __all__ = [
     "resolve_feature_score_source",
     "resolve_gradient_sites",
     "resolve_tokenizer",
-    "recipe_weight_equivalence",
+    "treatment_weight_equivalence",
     "stack_column_tensors",
     "token_strings_to_ids",
     "token_strings_to_last_ids",

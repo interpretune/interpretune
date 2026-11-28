@@ -10,10 +10,10 @@ pytest.importorskip("venngram", reason="the venngram extra is not installed")
 from interpretune.analysis.backends.capabilities import InterventionSupport, PositionScope
 from interpretune.analysis.backends.interventions import InterventionSpec, _apply_op_to_region
 from interpretune.analysis.venngram import (
-    check_recipe,
+    check_treatment,
     export_book,
-    load_recipe,
-    recipe_interventions,
+    load_treatment,
+    treatment_interventions,
     support_mapping,
     venngram_support,
 )
@@ -33,9 +33,9 @@ def _book(interventions, **kwargs):
 
 
 def _round_trip(interventions, **kwargs):
-    """The payload a written and re-read book applies, with the recipe it read."""
-    recipe = load_recipe(yaml.safe_load(yaml.safe_dump(_book(interventions, **kwargs)))).recipe
-    return recipe_interventions(recipe, site_widths={SITE: WIDTH}), recipe
+    """The payload a written and re-read book applies, with the treatment it read."""
+    treatment = load_treatment(yaml.safe_load(yaml.safe_dump(_book(interventions, **kwargs)))).treatment
+    return treatment_interventions(treatment, site_widths={SITE: WIDTH}), treatment
 
 
 def _apply(specs, region):
@@ -74,15 +74,15 @@ class TestRoundTrip:
 
     def test_a_vector_scale_is_a_unit_set_of_the_units_it_changes(self):
         spec = InterventionSpec(torch.tensor([1.0, 2.0, 1.0, 0.5]), "scale", 1.0)
-        payload, recipe = _round_trip({HOOK: spec})
-        assert recipe.stages[0].site == SITE  # a unit set names its layers, so its stage names none
-        assert recipe.stages[0].ops[0].unit_doses(recipe.book) == {(3, 1): 2.0, (3, 3): 0.5}
+        payload, treatment = _round_trip({HOOK: spec})
+        assert treatment.stages[0].site == SITE  # a unit set names its layers, so its stage names none
+        assert treatment.stages[0].ops[0].unit_doses(treatment.book) == {(3, 1): 2.0, (3, 3): 0.5}
         assert payload[HOOK][0].intervention_tensor.tolist() == spec.intervention_tensor.tolist()
 
     def test_a_vector_add_at_a_unit_site_is_a_unit_set_with_its_scale_folded_in(self):
         spec = InterventionSpec(torch.tensor([0.0, 2.0, 0.0, 0.0]), "add", 0.5)
-        payload, recipe = _round_trip({HOOK: spec}, unit_sites={SITE}, basis=None)
-        assert recipe.operands == {} and recipe.stages[0].ops[0].unit_doses(recipe.book) == {(3, 1): 1.0}
+        payload, treatment = _round_trip({HOOK: spec}, unit_sites={SITE}, basis=None)
+        assert treatment.operands == {} and treatment.stages[0].ops[0].unit_doses(treatment.book) == {(3, 1): 1.0}
         torch.testing.assert_close(_apply(payload[HOOK], REGION.clone()), _apply([spec], REGION.clone()))
 
     @pytest.mark.parametrize(
@@ -93,8 +93,8 @@ class TestRoundTrip:
         ],
     )
     def test_a_constant_vector_scale_is_a_dose(self, spec, dose):
-        _, recipe = _round_trip({HOOK: spec})
-        op = recipe.stages[0].ops[0]
+        _, treatment = _round_trip({HOOK: spec})
+        op = treatment.stages[0].ops[0]
         assert op.target is None and op.value.dose == dose
 
     def test_order_and_scopes_survive(self):
@@ -102,8 +102,8 @@ class TestRoundTrip:
         second = InterventionSpec(torch.tensor(2.0), "scale", position_scope="all_positions")
         third = InterventionSpec(VECTOR, "reject", position_scope=PositionScope.LAST_TOKEN)
         other = InterventionSpec(torch.tensor(1.0), "add")
-        payload, recipe = _round_trip({HOOK: [first, second, third], "blocks.4.hook_resid_pre": other})
-        assert [(s.site, s.tokens.kind, [o.op for o in s.ops]) for s in recipe.stages] == [
+        payload, treatment = _round_trip({HOOK: [first, second, third], "blocks.4.hook_resid_pre": other})
+        assert [(s.site, s.tokens.kind, [o.op for o in s.ops]) for s in treatment.stages] == [
             (HOOK, "all", ["add", "scale"]),
             (HOOK, "last", ["reject"]),
             ("blocks.4.hook_resid_pre", "last", ["add"]),
@@ -119,7 +119,7 @@ class TestRoundTrip:
             PositionScope.LAST_TOKEN,
         ]
 
-    def test_a_payload_read_from_a_recipe_exports_back_to_the_same_payload(self):
+    def test_a_payload_read_from_a_treatment_exports_back_to_the_same_payload(self):
         first, _ = _round_trip({HOOK: [InterventionSpec(VECTOR, "add", 0.5)]})
         second, _ = _round_trip(first)
         assert second[HOOK][0].intervention_tensor.tolist() == first[HOOK][0].intervention_tensor.tolist()
@@ -140,8 +140,8 @@ class TestOperands:
         document = _book({HOOK: spec}, sidecar_dir=tmp_path)
         path = tmp_path / "book.yaml"
         path.write_text(yaml.safe_dump(document), encoding="utf-8")
-        recipe = load_recipe(path).recipe
-        operand = recipe.operands["operand_0"]
+        treatment = load_treatment(path).treatment
+        operand = treatment.operands["operand_0"]
         assert operand.file == "exported.operands.safetensors" and operand.values is None
         values, shape = operand.load(tmp_path)
         assert shape == (INLINE_LIMIT + 1,) and values[-1] == INLINE_LIMIT
@@ -212,7 +212,7 @@ def test_an_exported_book_passes_venngrams_conformance_under_the_published_recor
             ]
         }
     )
-    assert check_recipe(load_recipe(document).recipe, support) == []
+    assert check_treatment(load_treatment(document).treatment, support) == []
     root = tmp_path / "published"
     root.mkdir()
     (root / "book.yaml").write_text(yaml.safe_dump(document), encoding="utf-8")

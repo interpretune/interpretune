@@ -11,7 +11,7 @@ import torch
 
 pytest.importorskip("venngram.graphs")
 
-from interpretune.analysis.venngram import export_graph_subset, recipe_feature_interventions  # noqa: E402
+from interpretune.analysis.venngram import export_graph_subset, treatment_feature_interventions  # noqa: E402
 from interpretune.utils import MisconfigurationException  # noqa: E402
 from tests.core.test_venngram_features import TRANSCODER  # noqa: E402
 
@@ -152,9 +152,9 @@ class TestRoundTrip:
                 }
             },
         }
-        recipe = AddressBook.from_mapping(book, base_dir=tmp_path).treatments["transfer"]
-        tuples = recipe_feature_interventions(
-            recipe, support=TRANSCODER, token_ids=[5, 6, 7, 8, 9], tokenizer=TOKENIZER
+        treatment = AddressBook.from_mapping(book, base_dir=tmp_path).treatments["transfer"]
+        tuples = treatment_feature_interventions(
+            treatment, support=TRANSCODER, token_ids=[5, 6, 7, 8, 9], tokenizer=TOKENIZER
         )
         # from_end offsets 2, 0 and 0 in a prompt of five tokens: positions 2, 4 and 4
         assert sorted(tuples) == [(1, 2, 7, 3.0), (1, 4, 8, 2.0), (2, 4, 9, 0.5)]

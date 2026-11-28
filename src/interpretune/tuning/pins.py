@@ -25,7 +25,7 @@ the dictionaries it was written against. Its ``requires`` pins them (venngram's 
 :func:`check_book_pins` refuses a book whose pins differ from them, naming each entry that does
 (``venngram.PinMismatchError``). Interpretune checks every book it reads for a module: the book of a configured
 intervention and :func:`~interpretune.tuning.sites.book_sets`, and a treatment
-(:func:`~interpretune.analysis.venngram.fetch.load_recipe`). A pinned book read with no module to check it against is
+(:func:`~interpretune.analysis.venngram.fetch.load_treatment`). A pinned book read with no module to check it against is
 refused. Finetuning-scheduler reads a schedule's ``addresses`` and asks the module's view to check each pinned book
 (``check_book``, which :func:`~interpretune.tuning.views.attach_tunable_view` gives every view it attaches).
 

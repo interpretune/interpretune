@@ -2127,7 +2127,7 @@ class TestGradientReadouts:
         """A treatment's readout, declared as a logit difference plus a block-5 projection, executes as the
         callable readout that writes the same scalar by hand (the reference test above checks that form)."""
         pytest.importorskip("venngram", reason="the venngram extra is not installed")
-        from interpretune.analysis.venngram import load_recipe, recipe_readout
+        from interpretune.analysis.venngram import load_treatment, treatment_readout
         from interpretune.testing.venngram_books import treatment_book
 
         direction = self._unit(0)
@@ -2164,7 +2164,7 @@ class TestGradientReadouts:
                 }
             ],
         }
-        declared = recipe_readout(load_recipe(treatment_book(doc)).recipe, n_layers=12)
+        declared = treatment_readout(load_treatment(treatment_book(doc)).treatment, n_layers=12)
         hand = self._readouts()
 
         def both(logits, activations):

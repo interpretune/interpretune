@@ -37,7 +37,7 @@ ops (venngram feature targets at an SAE's ``hook_sae_acts_post``) reach sae_lens
 Sites are module paths under the root, so the same latent model attaches wherever a module computes the activations: a
 core module's ``model.model.layers.N.mlp``, an nnsight module's ``hf_model.model.layers.N.mlp`` or a TransformerLens
 bridge's hook points. Which latent models tune well, and how, is open research, so this module provides the seam and no
-recipe.
+treatment.
 """
 
 from __future__ import annotations

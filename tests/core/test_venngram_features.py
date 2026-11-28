@@ -13,10 +13,10 @@ from interpretune.analysis.backends.capabilities import (
 )
 from interpretune.analysis.backends.interventions import apply_intervention
 from interpretune.analysis.venngram import (
-    check_recipe,
-    load_recipe,
-    recipe_feature_interventions,
-    recipe_interventions,
+    check_treatment,
+    load_treatment,
+    treatment_feature_interventions,
+    treatment_interventions,
     require_supported,
     support_mapping,
     venngram_feature_subsets,
@@ -46,10 +46,10 @@ def _feature_record(detail: FeatureTargetSupport) -> InterventionSupport:
     )
 
 
-def _recipe(ops, *, site=SITE, tokens="last", sets=None):
+def _treatment(ops, *, site=SITE, tokens="last", sets=None):
     operands = {"v": {"shape": [2], "values": [1.0, 2.0], "basis": "b"}}
     sets = sets or {"top": {"features": "3,7", "layers": [2, 5]}}
-    return load_recipe(
+    return load_treatment(
         treatment_book(
             {
                 "name": "feature-treatment",
@@ -65,7 +65,7 @@ def _recipe(ops, *, site=SITE, tokens="last", sets=None):
                 "stages": [{"site": site, "tokens": tokens, "ops": ops}],
             }
         )
-    ).recipe
+    ).treatment
 
 
 def _from(column="score", transform=(), table="graph"):
@@ -85,7 +85,7 @@ SCORES = {(2, 3): 2.0, (2, 7): -4.0, (5, 3): 1.0, (5, 7): 0.0}
 
 class TestModelBackendPath:
     def test_an_add_scatters_at_the_latent_sub_hook_and_applies(self):
-        payload = recipe_interventions(_recipe([_op(dose=0.5)]), site_widths={HOOKED: 16})
+        payload = treatment_interventions(_treatment([_op(dose=0.5)]), site_widths={HOOKED: 16})
         assert sorted(payload) == [f"blocks.2.{HOOKED}", f"blocks.5.{HOOKED}"]
         (spec,) = payload[f"blocks.2.{HOOKED}"]
         assert spec.op == "add" and spec.position_scope is PositionScope.LAST_TOKEN
@@ -94,7 +94,7 @@ class TestModelBackendPath:
         assert out[0, 2, 3] == 0.5 and out[0, 2, 7] == 0.5 and out[0, 0, 3] == 0.0
 
     def test_a_scale_leaves_the_unnamed_features_at_one(self):
-        (spec,) = recipe_interventions(_recipe([_op("scale", dose=0.0)]), site_widths={HOOKED: 16})[
+        (spec,) = treatment_interventions(_treatment([_op("scale", dose=0.0)]), site_widths={HOOKED: 16})[
             f"blocks.2.{HOOKED}"
         ]
         assert spec.op == "scale"
@@ -103,13 +103,13 @@ class TestModelBackendPath:
     def test_a_latent_name_lists_its_features_in_units(self):
         """Venngram's `target_kind` reads this as units; it must not scatter into the site's own activation."""
         sets = {"top": {"features": "sae", "point": SITE, "layers": [5], "units": [1, 9]}}
-        payload = recipe_interventions(_recipe([_op(dose=2.0)], sets=sets), site_widths={HOOKED: 16, SITE: 8})
+        payload = treatment_interventions(_treatment([_op(dose=2.0)], sets=sets), site_widths={HOOKED: 16, SITE: 8})
         (spec,) = payload[f"blocks.5.{HOOKED}"]
         assert list(payload) == [f"blocks.5.{HOOKED}"] and spec.intervention_tensor[9] == 2.0
 
     def test_a_per_layer_doses_table_may_leave_features_undosed(self):
         sets = {"top": {"features": "sae", "layers": [2, 5], "units": [3, 7]}}
-        payload = recipe_interventions(_recipe([_op(doses={2: {3: 1.5}})], sets=sets), site_widths={HOOKED: 16})
+        payload = treatment_interventions(_treatment([_op(doses={2: {3: 1.5}})], sets=sets), site_widths={HOOKED: 16})
         assert list(payload) == [f"blocks.2.{HOOKED}"]
         assert torch.count_nonzero(payload[f"blocks.2.{HOOKED}"][0].intervention_tensor) == 1
 
@@ -147,33 +147,35 @@ class TestModelBackendPath:
     )
     def test_what_it_cannot_translate_is_refused_by_name(self, ops, kwargs, match):
         with pytest.raises(MisconfigurationException, match=match):
-            recipe_interventions(_recipe(ops, **kwargs), site_widths={HOOKED: 16})
+            treatment_interventions(_treatment(ops, **kwargs), site_widths={HOOKED: 16})
 
     def test_a_dose_runs_its_transforms_too(self):
         """Venngram's transforms apply to a dose or a doses table, not only to a table (venngram's conformance
         vectors include both)."""
         value = {"dose": -0.5, "transform": ["abs", {"scale": {"factor": 4.0}}]}
-        (spec,) = recipe_interventions(_recipe([_op(**value)]), site_widths={HOOKED: 16})[f"blocks.2.{HOOKED}"]
+        (spec,) = treatment_interventions(_treatment([_op(**value)]), site_widths={HOOKED: 16})[f"blocks.2.{HOOKED}"]
         assert spec.intervention_tensor[3] == 2.0 and spec.intervention_tensor[7] == 2.0
         doses = {"doses": {2: {3: 3.0}, 5: {7: -1.5}}, "transform": [{"statistic": {"name": "t"}}]}
         sets = {"top": {"features": "sae", "layers": [2, 5], "units": [3, 7]}}
-        payload = recipe_interventions(
-            _recipe([_op(**doses)], sets=sets), site_widths={HOOKED: 16}, statistics={"t": {(2, 3): 2.0, (5, 7): 4.0}}
+        payload = treatment_interventions(
+            _treatment([_op(**doses)], sets=sets),
+            site_widths={HOOKED: 16},
+            statistics={"t": {(2, 3): 2.0, (5, 7): 4.0}},
         )
         assert payload[f"blocks.2.{HOOKED}"][0].intervention_tensor[3] == 6.0
         assert payload[f"blocks.5.{HOOKED}"][0].intervention_tensor[7] == -6.0
 
     def test_the_latent_width_is_required_and_bounds_the_features(self):
         with pytest.raises(MisconfigurationException, match="no width was supplied for this site"):
-            recipe_interventions(_recipe([_op(dose=0.5)]), site_widths={SITE: 16})
+            treatment_interventions(_treatment([_op(dose=0.5)]), site_widths={SITE: 16})
         with pytest.raises(MisconfigurationException, match="unit 7 at layer 2 is outside the site width 4"):
-            recipe_interventions(_recipe([_op(dose=0.5)]), site_widths={HOOKED: 4})
+            treatment_interventions(_treatment([_op(dose=0.5)]), site_widths={HOOKED: 4})
 
 
 class TestEvidenceValues:
     def _values(self, *transform, column="score", tables=None, statistics=None):
-        payload = recipe_interventions(
-            _recipe([_op(**_from(column, transform))]),
+        payload = treatment_interventions(
+            _treatment([_op(**_from(column, transform))]),
             site_widths={HOOKED: 8},
             tables=tables or _table(score=SCORES, activation={k: 3.0 for k in SCORES}),
             statistics=statistics,
@@ -270,7 +272,9 @@ class TestEvidenceValues:
     )
     def test_what_the_caller_did_not_supply_is_refused_by_name(self, value, tables, statistics, match):
         with pytest.raises(MisconfigurationException, match=match):
-            recipe_interventions(_recipe([_op(**value)]), site_widths={HOOKED: 8}, tables=tables, statistics=statistics)
+            treatment_interventions(
+                _treatment([_op(**value)]), site_widths={HOOKED: 8}, tables=tables, statistics=statistics
+            )
 
     def test_a_statistic_may_be_given_per_member(self):
         per_member = {"median": {(2, 3): 2.0, (2, 7): 4.0, (5, 3): 0.5, (5, 7): 1.0}}
@@ -290,15 +294,17 @@ class TestEvidenceValues:
 
     def test_a_unit_target_reads_a_table_too(self):
         sets = {"top": {"point": SITE, "layers": [2], "units": [3]}}
-        payload = recipe_interventions(
-            _recipe([_op(**_from())], sets=sets), site_widths={SITE: 8}, tables=_table(score=SCORES)
+        payload = treatment_interventions(
+            _treatment([_op(**_from())], sets=sets), site_widths={SITE: 8}, tables=_table(score=SCORES)
         )
         assert payload[f"blocks.2.{SITE}"][0].intervention_tensor[3] == 2.0
 
     def test_a_whole_activation_op_still_takes_a_single_dose(self):
         op = {"op": "add", "value": _from()}
         with pytest.raises(MisconfigurationException, match="takes a single `dose`"):
-            recipe_interventions(_recipe([op], site=f"blocks.2.{SITE}"), site_widths={}, tables=_table(score=SCORES))
+            treatment_interventions(
+                _treatment([op], site=f"blocks.2.{SITE}"), site_widths={}, tables=_table(score=SCORES)
+            )
 
 
 class TestVenngramConformance:
@@ -306,7 +312,7 @@ class TestVenngramConformance:
 
     @staticmethod
     def _evaluate(case):
-        """One conformance vector through the real path: a recipe whose feature set names one member per vector
+        """One conformance vector through the real path: a treatment whose feature set names one member per vector
         member, its value and transforms as the vector writes them, evaluated by ``member_values``."""
         from interpretune.analysis.venngram.values import member_values
 
@@ -319,14 +325,14 @@ class TestVenngramConformance:
             value = {"from": {"table": "e", "column": case.column}}
         value["transform"] = [{t.name: dict(t.params)} if t.params else t.name for t in case.transform]
         sets = {"top": {"features": "sae", "layers": [0], "units": list(range(n))}}
-        recipe = _recipe([{"op": "add", "target": {"set": "top"}, "value": value}], sets=sets)
+        treatment = _treatment([{"op": "add", "target": {"set": "top"}, "value": value}], sets=sets)
         columns = {c for m in case.members for c in m.columns}
         tables = {
             "e": {c: {(0, i): m.columns[c] for i, m in enumerate(case.members) if c in m.columns} for c in columns}
         }
         names = {s for m in case.members for s in m.statistics}
         statistics = {s: {(0, i): m.statistics[s] for i, m in enumerate(case.members)} for s in names}
-        values = member_values(recipe, recipe.stages[0].ops[0], tables=tables, statistics=statistics)
+        values = member_values(treatment, treatment.stages[0].ops[0], tables=tables, statistics=statistics)
         return [values[(0, i)] for i in range(n)]
 
     def test_every_transform_vector_agrees(self):
@@ -341,8 +347,8 @@ class TestVenngramConformance:
         assert vg_ops.check_transforms(lambda case: [v + 1.0 for v in self._evaluate(case)])
 
     def test_the_table_transforms_agree_with_venngrams(self):
-        """Venngram refuses a table-reading transform on a dose when it reads the recipe; the evaluator refuses the
-        same set."""
+        """Venngram refuses a table-reading transform on a dose when it reads the treatment; the evaluator refuses
+        the same set."""
         from interpretune.analysis.venngram.values import EVALUATED_TRANSFORMS, TABLE_TRANSFORMS
 
         vg_ops = pytest.importorskip("venngram.ops")
@@ -351,18 +357,18 @@ class TestVenngramConformance:
         from venngram.errors import AddressError
 
         with pytest.raises(AddressError, match="read the `from` table"):
-            _recipe([_op(dose=1.0, transform=[{"sign_of": {"column": "score"}}])])
+            _treatment([_op(dose=1.0, transform=[{"sign_of": {"column": "score"}}])])
 
 
 class TestAnalysisBackendPath:
     TOKENS = {"positions": [4, 6]}
     SITE = "transcoder.features"
 
-    def _recipe(self, **value):
-        return _recipe([_op("replace", **value)], site=self.SITE, tokens=self.TOKENS)
+    def _treatment(self, **value):
+        return _treatment([_op("replace", **value)], site=self.SITE, tokens=self.TOKENS)
 
     def test_a_replace_becomes_one_tuple_per_member_and_position(self):
-        tuples = recipe_feature_interventions(self._recipe(dose=2.5), support=TRANSCODER)
+        tuples = treatment_feature_interventions(self._treatment(dose=2.5), support=TRANSCODER)
         assert sorted(tuples) == sorted(
             (layer, position, feature, 2.5) for layer in (2, 5) for feature in (3, 7) for position in (4, 6)
         )
@@ -410,8 +416,8 @@ class TestAnalysisBackendPath:
                 **settings,
             },
         )
-        ours = recipe_feature_interventions(
-            _recipe([_op("replace", **value)], site=self.SITE, tokens={"positions": [4]}),
+        ours = treatment_feature_interventions(
+            _treatment([_op("replace", **value)], site=self.SITE, tokens={"positions": [4]}),
             support=TRANSCODER,
             tables=_table(score=SCORES, activation=activations),
         )
@@ -434,21 +440,21 @@ class TestAnalysisBackendPath:
         ],
     )
     def test_what_tuples_cannot_express_is_refused_by_name(self, ops, tokens, match):
-        recipe = _recipe(ops, site=self.SITE, tokens=tokens)
+        treatment = _treatment(ops, site=self.SITE, tokens=tokens)
         with pytest.raises(MisconfigurationException, match=match):
-            recipe_feature_interventions(recipe, support=TRANSCODER)
+            treatment_feature_interventions(treatment, support=TRANSCODER)
 
     def test_a_backend_not_honouring_constant_cannot_take_computed_values(self):
         scores_only = FeatureTargetSupport(value_sources=frozenset({"top_feature_scores"}))
-        with pytest.raises(MisconfigurationException, match="cannot take a recipe's computed values"):
-            recipe_feature_interventions(self._recipe(dose=1.0), support=scores_only)
+        with pytest.raises(MisconfigurationException, match="cannot take a treatment's computed values"):
+            treatment_feature_interventions(self._treatment(dose=1.0), support=scores_only)
         assert venngram_feature_support(_feature_record(scores_only)).values == frozenset()
 
     @pytest.mark.parametrize("op, combine", [("add", lambda a, d: a + d), ("scale", lambda a, d: a * d)])
     def test_add_and_scale_are_relative_to_the_clean_capture(self, op, combine):
         clean = torch.arange(6 * 8 * 8, dtype=torch.float32).reshape(6, 8, 8) / 10
-        recipe = _recipe([_op(op, dose=1.5)], site=self.SITE, tokens=self.TOKENS)
-        tuples = recipe_feature_interventions(recipe, support=CAPTURING, clean_activations=clean)
+        treatment = _treatment([_op(op, dose=1.5)], site=self.SITE, tokens=self.TOKENS)
+        tuples = treatment_feature_interventions(treatment, support=CAPTURING, clean_activations=clean)
         assert sorted(tuples) == sorted(
             (layer, position, feature, pytest.approx(combine(float(clean[layer, position, feature]), 1.5)))
             for layer in (2, 5)
@@ -457,51 +463,51 @@ class TestAnalysisBackendPath:
         )
 
     def test_a_relative_op_needs_the_capture_passed(self):
-        recipe = _recipe([_op("add", dose=1.0)], site=self.SITE, tokens=self.TOKENS)
+        treatment = _treatment([_op("add", dose=1.0)], site=self.SITE, tokens=self.TOKENS)
         with pytest.raises(MisconfigurationException, match="pass `clean_activations`"):
-            recipe_feature_interventions(recipe, support=CAPTURING)
+            treatment_feature_interventions(treatment, support=CAPTURING)
         with pytest.raises(
             MisconfigurationException, match=r"of shape \(6, 5, 8\).*no activation at layer 2, position 6"
         ):
-            recipe_feature_interventions(recipe, support=CAPTURING, clean_activations=torch.zeros(6, 5, 8))
+            treatment_feature_interventions(treatment, support=CAPTURING, clean_activations=torch.zeros(6, 5, 8))
 
     def test_a_replace_needs_no_capture(self):
-        """The capture is read only for a relative op, so a replace-only recipe translates as it did."""
-        assert recipe_feature_interventions(self._recipe(dose=2.0), support=CAPTURING, clean_activations=None)
+        """The capture is read only for a relative op, so a replace-only treatment translates as it did."""
+        assert treatment_feature_interventions(self._treatment(dose=2.0), support=CAPTURING, clean_activations=None)
 
     def test_add_and_scale_are_declared_only_with_a_capture(self):
-        recipe = _recipe([_op("add", dose=1.0)], site=self.SITE, tokens=self.TOKENS)
+        treatment = _treatment([_op("add", dose=1.0)], site=self.SITE, tokens=self.TOKENS)
         plain, capturing = (venngram_feature_support(_feature_record(d)) for d in (TRANSCODER, CAPTURING))
         assert plain.ops == frozenset({"replace"})
         assert capturing.ops == frozenset({"replace", "add", "scale"})
-        refusals = check_recipe(recipe, plain, analysis_backend=True)
+        refusals = check_treatment(treatment, plain, analysis_backend=True)
         assert any("`add`): the op is not supported" in r for r in refusals), refusals
-        assert check_recipe(recipe, capturing, analysis_backend=True) == []
+        assert check_treatment(treatment, capturing, analysis_backend=True) == []
 
 
 class TestSupport:
     INTERVENTION = InterventionSupport.every()
 
     def test_feature_targets_are_declared_only_with_a_latent_model(self):
-        recipe = _recipe([_op(dose=0.5)])
-        assert any("target `features`" in r for r in check_recipe(recipe, venngram_support(self.INTERVENTION)))
-        require_supported(recipe, venngram_support(self.INTERVENTION, latent_models=True))
+        treatment = _treatment([_op(dose=0.5)])
+        assert any("target `features`" in r for r in check_treatment(treatment, venngram_support(self.INTERVENTION)))
+        require_supported(treatment, venngram_support(self.INTERVENTION, latent_models=True))
 
     def test_a_statistic_is_declared_only_when_the_caller_names_one(self):
-        recipe = _recipe([_op(**_from(transform=[{"statistic": {"name": "median"}}]))])
+        treatment = _treatment([_op(**_from(transform=[{"statistic": {"name": "median"}}]))])
         declared = venngram_support(self.INTERVENTION, latent_models=True, statistics=frozenset({"median"}))
         assert any(
             "transform `statistic`" in r
-            for r in check_recipe(recipe, venngram_support(self.INTERVENTION, latent_models=True))
+            for r in check_treatment(treatment, venngram_support(self.INTERVENTION, latent_models=True))
         )
-        assert check_recipe(recipe, declared) == []
+        assert check_treatment(treatment, declared) == []
 
     def test_the_analysis_path_checks_with_its_own_refusals(self):
-        recipe = _recipe([_op("replace", dose=1.0)], site="transcoder.features", tokens={"positions": [1]})
+        treatment = _treatment([_op("replace", dose=1.0)], site="transcoder.features", tokens={"positions": [1]})
         support = venngram_feature_support(_feature_record(TRANSCODER))
-        assert check_recipe(recipe, support, analysis_backend=True) == []
-        require_supported(recipe, support, analysis_backend=True)
-        assert any("no native translation at a sub-hook" in r for r in check_recipe(recipe, support))
+        assert check_treatment(treatment, support, analysis_backend=True) == []
+        require_supported(treatment, support, analysis_backend=True)
+        assert any("no native translation at a sub-hook" in r for r in check_treatment(treatment, support))
 
     @pytest.mark.parametrize(
         "support",
@@ -544,8 +550,8 @@ NODES = [
 ]
 
 
-def _graph_recipe(tmp_path, ops, nodes=NODES, value_shape=None, tc_kind="transcoder", universe=None):
-    """A book carrying one graph subset and a treatment applying ``ops`` to it, read as that treatment's recipe."""
+def _graph_treatment(tmp_path, ops, nodes=NODES, value_shape=None, tc_kind="transcoder", universe=None):
+    """A book carrying one graph subset and a treatment applying ``ops`` to it, read back as that treatment."""
     import hashlib
 
     import yaml
@@ -595,22 +601,26 @@ class TestGraphSubsets:
     """#966: a graph subset distilled from one prompt, placed by its anchors in another as feature tuples."""
 
     def test_a_replace_places_each_node_by_its_anchor_with_its_column(self, tmp_path):
-        recipe = _graph_recipe(tmp_path, [_graph_op()])
-        tuples = recipe_feature_interventions(recipe, support=TRANSCODER, token_ids=PROMPT, tokenizer=GRAPH_TOKENIZER)
+        treatment = _graph_treatment(tmp_path, [_graph_op()])
+        tuples = treatment_feature_interventions(
+            treatment, support=TRANSCODER, token_ids=PROMPT, tokenizer=GRAPH_TOKENIZER
+        )
         assert tuples == [(1, 3, 7, 3.0), (1, 1, 8, 2.0)]
 
     def test_an_add_of_a_baseline_delta_is_relative_to_the_clean_activation(self, tmp_path):
-        recipe = _graph_recipe(tmp_path, [_graph_op("add", baseline="baseline", transform=[{"scale": {"factor": 2}}])])
+        treatment = _graph_treatment(
+            tmp_path, [_graph_op("add", baseline="baseline", transform=[{"scale": {"factor": 2}}])]
+        )
         clean = torch.arange(2 * 4 * 10, dtype=torch.float32).reshape(2, 4, 10)
-        tuples = recipe_feature_interventions(
-            recipe, support=CAPTURING, clean_activations=clean, token_ids=PROMPT, tokenizer=GRAPH_TOKENIZER
+        tuples = treatment_feature_interventions(
+            treatment, support=CAPTURING, clean_activations=clean, token_ids=PROMPT, tokenizer=GRAPH_TOKENIZER
         )
         assert tuples == [(1, 3, 7, float(clean[1, 3, 7]) + 4.0), (1, 1, 8, float(clean[1, 1, 8]) + 3.0)]
 
     def test_anchors_that_need_no_tokenizer_resolve_without_one(self, tmp_path):
         nodes = [_node("f0", 7, {"kind": "absolute", "position": 2}, 1.5), _node("f1", 8, {"kind": "all"}, -1.0)]
-        tuples = recipe_feature_interventions(
-            _graph_recipe(tmp_path, [_graph_op()], nodes=nodes), support=TRANSCODER, token_ids=[1, 2, 3]
+        tuples = treatment_feature_interventions(
+            _graph_treatment(tmp_path, [_graph_op()], nodes=nodes), support=TRANSCODER, token_ids=[1, 2, 3]
         )
         assert tuples == [(1, 2, 7, 1.5)] + [(1, p, 8, -1.0) for p in range(3)]
 
@@ -623,10 +633,10 @@ class TestGraphSubsets:
         ],
     )
     def test_a_graph_that_cannot_be_placed_is_refused_whole(self, tmp_path, kwargs, match):
-        recipe = _graph_recipe(tmp_path, [_graph_op()])
+        treatment = _graph_treatment(tmp_path, [_graph_op()])
         kwargs = {"tokenizer": GRAPH_TOKENIZER, **kwargs} if match != "pinned tokenizer" else kwargs
         with pytest.raises(MisconfigurationException, match=match):
-            recipe_feature_interventions(recipe, support=TRANSCODER, **kwargs)
+            treatment_feature_interventions(treatment, support=TRANSCODER, **kwargs)
 
     @pytest.mark.parametrize(
         "ops, support, match, value_shape",
@@ -648,9 +658,9 @@ class TestGraphSubsets:
         if value_shape is not None:
             nodes = NODES + [{**_node("b0", 4, {"kind": "absolute", "position": 0}, [0.5, -1.0], space="bsf")}]
             nodes[-1]["baseline"] = [0.0, 0.0]
-        recipe = _graph_recipe(tmp_path, ops, nodes=nodes, value_shape=value_shape)
+        treatment = _graph_treatment(tmp_path, ops, nodes=nodes, value_shape=value_shape)
         with pytest.raises(MisconfigurationException, match=match):
-            recipe_feature_interventions(recipe, support=support, token_ids=PROMPT, tokenizer=GRAPH_TOKENIZER)
+            treatment_feature_interventions(treatment, support=support, token_ids=PROMPT, tokenizer=GRAPH_TOKENIZER)
 
     @pytest.mark.parametrize(
         "detail, ops", [(TRANSCODER, {"replace"}), (CAPTURING, {"replace", "add"})], ids=["plain", "capturing"]
@@ -672,18 +682,22 @@ class TestGraphSubsets:
         ids=["replace", "restriction", "add"],
     )
     def test_the_declaration_and_the_apply_path_agree(self, tmp_path, ops, refused):
-        """Venngram's check of the declaration refuses what the apply path refuses, so a recipe passing one passes
-        the other."""
-        recipe = _graph_recipe(tmp_path, ops)
-        declared = venngram_feature_subsets(_feature_record(TRANSCODER)).check_treatment(recipe)
+        """Venngram's check of the declaration refuses what the apply path refuses, so a treatment passing one
+        passes the other."""
+        treatment = _graph_treatment(tmp_path, ops)
+        declared = venngram_feature_subsets(_feature_record(TRANSCODER)).check_treatment(treatment)
         assert bool(declared) is refused, declared
-        checked = check_recipe(recipe, venngram_feature_support(_feature_record(TRANSCODER)), analysis_backend=True)
+        checked = check_treatment(
+            treatment, venngram_feature_support(_feature_record(TRANSCODER)), analysis_backend=True
+        )
         assert checked == declared
         if refused:
             with pytest.raises(MisconfigurationException):
-                recipe_feature_interventions(recipe, support=TRANSCODER, token_ids=PROMPT, tokenizer=GRAPH_TOKENIZER)
+                treatment_feature_interventions(
+                    treatment, support=TRANSCODER, token_ids=PROMPT, tokenizer=GRAPH_TOKENIZER
+                )
         else:
-            recipe_feature_interventions(recipe, support=TRANSCODER, token_ids=PROMPT, tokenizer=GRAPH_TOKENIZER)
+            treatment_feature_interventions(treatment, support=TRANSCODER, token_ids=PROMPT, tokenizer=GRAPH_TOKENIZER)
 
 
 GRAPH_HOOKED = f"{GRAPH_SITE}.hook_sae_acts_post"
@@ -705,12 +719,12 @@ class TestGraphSubsetsOnTheModelBackend:
     """#966: the same graph subset written at an attached latent model's sub-hook, one spec per layer and
     position."""
 
-    def _payload(self, recipe, width=16, **kwargs):
+    def _payload(self, treatment, width=16, **kwargs):
         kwargs = {"token_ids": PROMPT, "tokenizer": GRAPH_TOKENIZER, **kwargs}
-        return recipe_interventions(recipe, site_widths={GRAPH_HOOKED: width}, **kwargs)
+        return treatment_interventions(treatment, site_widths={GRAPH_HOOKED: width}, **kwargs)
 
     def test_a_replace_writes_each_node_at_its_anchored_position_alone(self, tmp_path):
-        payload = self._payload(_graph_recipe(tmp_path, [_graph_op()]))
+        payload = self._payload(_graph_treatment(tmp_path, [_graph_op()]))
         assert list(payload) == [f"blocks.1.{GRAPH_HOOKED}"]
         specs = payload[f"blocks.1.{GRAPH_HOOKED}"]
         assert [(s.op, s.positions, s.unit_indices) for s in specs] == [
@@ -724,12 +738,12 @@ class TestGraphSubsetsOnTheModelBackend:
 
     def test_an_add_adds_the_transformed_delta_with_no_clean_capture(self, tmp_path):
         op = _graph_op("add", baseline="baseline", transform=[{"scale": {"factor": 2}}])
-        out = _apply(self._payload(_graph_recipe(tmp_path, [op])), torch.ones(1, 4, 16))
+        out = _apply(self._payload(_graph_treatment(tmp_path, [op])), torch.ones(1, 4, 16))
         assert out[0, 3, 7] == 1.0 + 4.0 and out[0, 1, 8] == 1.0 + 3.0
 
     def test_nodes_sharing_a_position_share_its_spec(self, tmp_path):
         nodes = [_node("f0", 7, {"kind": "absolute", "position": 2}, 1.5), _node("f1", 8, {"kind": "all"}, -1.0)]
-        specs = self._payload(_graph_recipe(tmp_path, [_graph_op()], nodes=nodes), token_ids=[1, 2, 3])[
+        specs = self._payload(_graph_treatment(tmp_path, [_graph_op()], nodes=nodes), token_ids=[1, 2, 3])[
             f"blocks.1.{GRAPH_HOOKED}"
         ]
         assert [(s.positions, s.unit_indices) for s in specs] == [((0,), (8,)), ((1,), (8,)), ((2,), (7, 8))]
@@ -740,7 +754,7 @@ class TestGraphSubsetsOnTheModelBackend:
             _block("b0", 2, {"kind": "absolute", "position": 0}, [0.5, -1.0]),
             _block("b1", 0, {"kind": "from_end", "offset": 0}, [1.0, 2.0]),
         ]
-        payload = self._payload(_graph_recipe(tmp_path, [_graph_op()], nodes=nodes, value_shape=[2]), width=8)
+        payload = self._payload(_graph_treatment(tmp_path, [_graph_op()], nodes=nodes, value_shape=[2]), width=8)
         specs = payload[f"blocks.1.{GRAPH_HOOKED}"]
         assert [(s.positions, s.unit_indices) for s in specs] == [((0,), (4, 5)), ((3,), (0, 1))]
         out = _apply(payload, torch.zeros(1, 4, 8))
@@ -769,21 +783,21 @@ class TestGraphSubsetsOnTheModelBackend:
         ],
     )
     def test_what_one_latent_model_cannot_take_is_refused_by_name(self, tmp_path, ops, nodes, kwargs, match):
-        recipe = _graph_recipe(tmp_path, ops, nodes=nodes, value_shape=[2])
+        treatment = _graph_treatment(tmp_path, ops, nodes=nodes, value_shape=[2])
         with pytest.raises(MisconfigurationException, match=match):
-            self._payload(recipe, **kwargs)
+            self._payload(treatment, **kwargs)
 
     def test_the_latent_width_is_required(self, tmp_path):
         with pytest.raises(MisconfigurationException, match="no width was supplied"):
-            recipe_interventions(_graph_recipe(tmp_path, [_graph_op()]), site_widths={}, token_ids=PROMPT)
+            treatment_interventions(_graph_treatment(tmp_path, [_graph_op()]), site_widths={}, token_ids=PROMPT)
 
     def test_a_cross_layer_transcoder_is_not_placed(self, tmp_path):
-        recipe = _graph_recipe(tmp_path, [_graph_op()], tc_kind="clt")
+        treatment = _graph_treatment(tmp_path, [_graph_op()], tc_kind="clt")
         with pytest.raises(MisconfigurationException, match="`clt` featurizer, which a latent sub-hook"):
-            self._payload(recipe)
+            self._payload(treatment)
 
     def test_a_restriction_writes_its_dose_on_the_complement_at_every_position(self, tmp_path):
-        payload = self._payload(_graph_recipe(tmp_path, [RESTRICTION]))
+        payload = self._payload(_graph_treatment(tmp_path, [RESTRICTION]))
         specs = payload[f"blocks.1.{GRAPH_HOOKED}"]
         # the universe is features 7, 8 and 9; the graph keeps 8 at position 1 and 7 at position 3
         expected = [((0,), (7, 8, 9)), ((1,), (7, 9)), ((2,), (7, 8, 9)), ((3,), (8, 9))]
@@ -794,20 +808,20 @@ class TestGraphSubsetsOnTheModelBackend:
         assert out[0, :, 7:10].sum() == 2.0  # only the kept coordinates survive within the universe
 
     def test_a_restriction_and_a_replace_compose_into_the_subset_alone(self, tmp_path):
-        out = _apply(self._payload(_graph_recipe(tmp_path, [RESTRICTION, _graph_op()])), torch.ones(1, 4, 16))
+        out = _apply(self._payload(_graph_treatment(tmp_path, [RESTRICTION, _graph_op()])), torch.ones(1, 4, 16))
         assert out[0, 3, 7] == 3.0 and out[0, 1, 8] == 2.0 and out[0, :, 7:10].sum() == 5.0
 
     def test_a_whole_space_universe_takes_the_latent_width(self, tmp_path):
-        recipe = _graph_recipe(tmp_path, [RESTRICTION], universe={"features": "tc", "layers": [1]})
-        specs = self._payload(recipe, width=10)[f"blocks.1.{GRAPH_HOOKED}"]
+        treatment = _graph_treatment(tmp_path, [RESTRICTION], universe={"features": "tc", "layers": [1]})
+        specs = self._payload(treatment, width=10)[f"blocks.1.{GRAPH_HOOKED}"]
         assert [len(s.unit_indices) for s in specs] == [10, 9, 10, 9]
         assert 8 not in specs[1].unit_indices and 7 not in specs[3].unit_indices
 
     def test_a_block_restriction_covers_each_blocks_columns(self, tmp_path):
         nodes = [_block("b0", 1, {"kind": "absolute", "position": 0}, [0.5, -1.0])]
         universe = {"features": "bsf", "layers": [1], "units": [0, 1]}
-        recipe = _graph_recipe(tmp_path, [RESTRICTION], nodes=nodes, value_shape=[2], universe=universe)
-        specs = self._payload(recipe, width=4, token_ids=[5, 6])[f"blocks.1.{GRAPH_HOOKED}"]
+        treatment = _graph_treatment(tmp_path, [RESTRICTION], nodes=nodes, value_shape=[2], universe=universe)
+        specs = self._payload(treatment, width=4, token_ids=[5, 6])[f"blocks.1.{GRAPH_HOOKED}"]
         assert [(s.positions, s.unit_indices) for s in specs] == [((0,), (0, 1)), ((1,), (0, 1, 2, 3))]
 
     @pytest.mark.parametrize(
@@ -818,12 +832,13 @@ class TestGraphSubsetsOnTheModelBackend:
         ],
     )
     def test_a_universe_the_graph_cannot_be_restricted_in_is_refused_by_name(self, tmp_path, universe, match):
-        recipe = _graph_recipe(tmp_path, [RESTRICTION], universe=universe, value_shape=[2])
+        treatment = _graph_treatment(tmp_path, [RESTRICTION], universe=universe, value_shape=[2])
         assert any(
-            match in r for r in check_recipe(recipe, venngram_support(InterventionSupport.every(), latent_models=True))
+            match in r
+            for r in check_treatment(treatment, venngram_support(InterventionSupport.every(), latent_models=True))
         )
         with pytest.raises(MisconfigurationException, match=match):
-            self._payload(recipe)
+            self._payload(treatment)
 
     def test_the_declaration_needs_an_attached_latent_model(self):
         from venngram.graphs import ANCHORS
@@ -846,12 +861,13 @@ class TestGraphSubsetsOnTheModelBackend:
         ids=["replace", "add", "restriction", "no-latent-model", "two-spaces"],
     )
     def test_the_check_and_the_apply_path_agree(self, tmp_path, ops, nodes, latent_models, refused):
-        """A recipe the model-backend check passes is one the apply path writes, and one it refuses is refused."""
-        recipe = _graph_recipe(tmp_path, ops, nodes=nodes, value_shape=[2])
-        checked = check_recipe(recipe, venngram_support(InterventionSupport.every(), latent_models=latent_models))
+        """A treatment the model-backend check passes is one the apply path writes, and one it refuses is
+        refused."""
+        treatment = _graph_treatment(tmp_path, ops, nodes=nodes, value_shape=[2])
+        checked = check_treatment(treatment, venngram_support(InterventionSupport.every(), latent_models=latent_models))
         assert bool(checked) is refused, checked
         if refused and latent_models:
             with pytest.raises(MisconfigurationException):
-                self._payload(recipe)
+                self._payload(treatment)
         elif not refused:
-            self._payload(recipe)
+            self._payload(treatment)

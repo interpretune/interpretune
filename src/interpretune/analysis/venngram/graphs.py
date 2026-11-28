@@ -13,10 +13,10 @@ r"""
 Exporting an Attribution Graph as a venngram Graph Subset
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-The inverse of applying a graph subset (:func:`~interpretune.analysis.venngram.apply.recipe_feature_interventions` with
-``target: {graph: <name>}``): a circuit-tracer attribution graph, usually pruned, written as venngram's ``graph_subset``
-document, so the reasoning it describes in one prompt can be applied in another, or read by any consumer without
-interpretune installed.
+The inverse of applying a graph subset (:func:`~interpretune.analysis.venngram.apply.treatment_feature_interventions`
+with ``target: {graph: <name>}``): a circuit-tracer attribution graph, usually pruned, written as venngram's
+``graph_subset`` document, so the reasoning it describes in one prompt can be applied in another, or read by any
+consumer without interpretune installed.
 
 Each selected feature of the graph is one feature node: its layer, source position and feature index, its activation,
 and an anchor that places it in a new prompt. Edges between the exported features carry their attributions, as
@@ -33,7 +33,7 @@ evidence. The source prompt's token ids, the attribution targets and the pruning
 
 Only feature nodes are written: error, embedding and logit nodes carry no activation a graph keeps, and a treatment
 never applies them. A graph whose features belong to no transcoder or cross-layer transcoder space is still written, but
-:func:`~interpretune.analysis.venngram.apply.recipe_feature_interventions` applies only those two kinds.
+:func:`~interpretune.analysis.venngram.apply.treatment_feature_interventions` applies only those two kinds.
 
 .. warning:: This is an experimental API and may change in a future release.
 """

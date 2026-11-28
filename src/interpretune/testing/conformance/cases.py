@@ -920,14 +920,14 @@ class ModelBackendConformance:
 
     # -- INTERVENTION: weight-space equivalence ----------------------------------------------------------
 
-    #: The per-neuron recipe's unit doses at ``mlp.out``'s input: an ablation, a tripling, and two shifts, one on a
+    #: The per-neuron treatment's unit doses at ``mlp.out``'s input: an ablation, a tripling, and two shifts, one on a
     #: scaled unit (so the composition order is exercised: the scale comes first and does not scale the later add).
     WEIGHT_FORM_SCALES: ClassVar[dict[int, float]] = {3: 0.0, 17: 3.0, 101: 0.0}
     WEIGHT_FORM_SHIFTS: ClassVar[dict[int, float]] = {17: 4.0, 640: -4.0}
 
     def _weight_form_document(self, suite, *, shift_factor: float = 1.0) -> dict[str, Any]:
-        """The per-neuron recipe at the capture layer, token scope ``all``, as a document: a unit ``scale`` then a
-        unit ``add``, with the shifts multiplied by ``shift_factor``."""
+        """The per-neuron treatment at the capture layer, token scope ``all``, as a document: a unit ``scale`` then
+        a unit ``add``, with the shifts multiplied by ``shift_factor``."""
         layer = suite.inputs.capture_layer
         units = sorted(set(self.WEIGHT_FORM_SCALES) | set(self.WEIGHT_FORM_SHIFTS))
         model = {"id": suite.inputs.model_id, "revision": "conformance"}
@@ -957,14 +957,14 @@ class ModelBackendConformance:
             }
         )
 
-    def _weight_form_recipe(self, suite, *, shift_factor: float = 1.0) -> Any:
+    def _weight_form_treatment(self, suite, *, shift_factor: float = 1.0) -> Any:
         """:meth:`_weight_form_document`, loaded."""
-        from interpretune.analysis.venngram import load_recipe
+        from interpretune.analysis.venngram import load_treatment
 
-        return load_recipe(self._weight_form_document(suite, shift_factor=shift_factor)).recipe
+        return load_treatment(self._weight_form_document(suite, shift_factor=shift_factor)).treatment
 
-    def _require_unit_layout(self, suite, recipe: Any) -> dict[str, int]:
-        """The recipe's site widths, read through the module's view.
+    def _require_unit_layout(self, suite, treatment: Any) -> dict[str, int]:
+        """The treatment's site widths, read through the module's view.
 
         A view that places no unit axis for ``mlp.out``'s weight (its component map records no ``layout``, or no
         published map describes the module's names) skips the case naming why: the weight form cannot be built without
@@ -973,7 +973,7 @@ class ModelBackendConformance:
         from interpretune.tuning.weights import weight_form_site_widths
 
         try:
-            return weight_form_site_widths(suite.module, recipe)
+            return weight_form_site_widths(suite.module, treatment)
         except ValueError as err:
             pytest.skip(f"the module's view places no unit axis for `mlp.out` (no component map `layout`): {err}")
 
@@ -1008,21 +1008,21 @@ class ModelBackendConformance:
         return forward, activation_form
 
     @conformance_case(capability=Capability.INTERVENTION, scope=PositionScope.ALL_POSITIONS, ops=("scale", "add"))
-    def test_a_per_neuron_recipe_weight_form_equals_its_activation_form(self, suite):
-        """A per-neuron recipe (unit ``scale`` and ``add`` at ``mlp.out``'s input, token scope ``all``) gives the
-        same logits applied as the weight edits it equals (``weight_form``, through the module's view of the real
-        component map) as through the backend's intervention path; taking the weight form back restores the base
-        logits exactly, and a weight form with other doses is told apart.
+    def test_a_per_neuron_treatment_weight_form_equals_its_activation_form(self, suite):
+        """A per-neuron treatment (unit ``scale`` and ``add`` at ``mlp.out``'s input, token scope ``all``) gives
+        the same logits applied as the weight edits it equals (``weight_form``, through the module's view of the
+        real component map) as through the backend's intervention path; taking the weight form back restores the
+        base logits exactly, and a weight form with other doses is told apart.
 
         Reaches the backend directly, on one batch the runner fed: the weight form edits the module's parameters between
-        forwards, which no single op invocation can interleave with a second recipe. The activation form is first shown
-        to move the logits beyond the tolerance, so the equivalence cannot hold because neither form did anything.
+        forwards, which no single op invocation can interleave with a second treatment. The activation form is first
+        shown to move the logits beyond the tolerance, so the equivalence cannot hold because neither form did anything.
         """
-        from interpretune.analysis.venngram import recipe_interventions
+        from interpretune.analysis.venngram import treatment_interventions
         from interpretune.tuning.weights import WeightEdit, check_weight_equivalence, weight_form
 
-        recipe = self._weight_form_recipe(suite)
-        payload = recipe_interventions(recipe, site_widths=self._require_unit_layout(suite, recipe))
+        treatment = self._weight_form_treatment(suite)
+        payload = treatment_interventions(treatment, site_widths=self._require_unit_layout(suite, treatment))
         forward, activation_form = self._equivalence_forms(suite, payload)
         base = forward()
         unmoved = check_weight_equivalence(forward, lambda: [], activation_form)
@@ -1030,27 +1030,27 @@ class ModelBackendConformance:
             f"the activation form left the logits within the equivalence tolerance of the base ({unmoved}), so the "
             "comparison below would hold vacuously"
         )
-        result = check_weight_equivalence(forward, lambda: weight_form(suite.module, recipe), activation_form)
+        result = check_weight_equivalence(forward, lambda: weight_form(suite.module, treatment), activation_form)
         assert result.equivalent, f"the weight form and the activation form differ on {suite.backend_name}: {result}"
         restored = forward()
         assert torch.equal(restored, base), (
             f"taking the weight form back left the logits off the base by {(restored - base).abs().max().item():.3e}"
         )
         assert not any(isinstance(m, WeightEdit) for m in suite.module.modules()), "a weight edit is still applied"
-        wrong = self._weight_form_recipe(suite, shift_factor=2.0)
+        wrong = self._weight_form_treatment(suite, shift_factor=2.0)
         mismatched = check_weight_equivalence(forward, lambda: weight_form(suite.module, wrong), activation_form)
         assert not mismatched.equivalent, f"a weight form with doubled shifts matched the activation form: {mismatched}"
         assert torch.equal(forward(), base), "taking the mismatched weight form back did not restore the base logits"
 
     @conformance_case(capability=Capability.INTERVENTION, scope=PositionScope.ALL_POSITIONS, ops=("scale", "add"))
     def test_the_weight_equivalence_op_reports_the_forms_equal(self, suite):
-        """``weight_equivalence_check`` through the runner, given the recipe as a document: every batch reports the
-        two forms equivalent, on logits of non-zero magnitude."""
+        """``weight_equivalence_check`` through the runner, given the treatment as a document: every batch reports
+        the two forms equivalent, on logits of non-zero magnitude."""
         import interpretune as it
         from interpretune import AnalysisCfg
 
-        self._require_unit_layout(suite, self._weight_form_recipe(suite))
-        run_inputs = {"recipe": self._weight_form_document(suite)}
+        self._require_unit_layout(suite, self._weight_form_treatment(suite))
+        run_inputs = {"treatment": self._weight_form_document(suite)}
         store = suite.run(AnalysisCfg(target_op=it.weight_equivalence_check, run_inputs=run_inputs))
         rows = list(zip(store["we_equivalent"], store["we_max_abs_diff"], store["we_max_abs"]))
         assert rows, "the op wrote no rows"
@@ -1100,13 +1100,13 @@ class ModelBackendConformance:
             }
         )
 
-    def _require_output_side(self, suite, recipe: Any) -> dict[str, int]:
+    def _require_output_side(self, suite, treatment: Any) -> dict[str, int]:
         """The output rejection's site width, read through the module's view; a view that cannot resolve
         ``mlp.out`` (no published map describes the module's names) skips the case naming why."""
         from interpretune.tuning.weights import weight_form_site_widths
 
         try:
-            return weight_form_site_widths(suite.module, recipe)
+            return weight_form_site_widths(suite.module, treatment)
         except ValueError as err:
             pytest.skip(f"the module's view does not resolve `mlp.out`'s weight: {err}")
 
@@ -1119,13 +1119,13 @@ class ModelBackendConformance:
 
         The activation form is first shown to move the logits beyond the tolerance.
         """
-        from interpretune.analysis.venngram import load_recipe, recipe_interventions
+        from interpretune.analysis.venngram import load_treatment, treatment_interventions
         from interpretune.tuning.weights import WeightEdit, check_weight_equivalence, weight_form
 
         basis = self._output_rejection_basis(suite)
         document = self._output_rejection_document(suite, basis, fraction=self.OUTPUT_REJECTION_FRACTION)
-        recipe = load_recipe(document).recipe
-        payload = recipe_interventions(recipe, site_widths=self._require_output_side(suite, recipe))
+        treatment = load_treatment(document).treatment
+        payload = treatment_interventions(treatment, site_widths=self._require_output_side(suite, treatment))
         forward, activation_form = self._equivalence_forms(suite, payload)
         base = forward()
         unmoved = check_weight_equivalence(forward, lambda: [], activation_form)
@@ -1133,13 +1133,13 @@ class ModelBackendConformance:
             f"the output rejection left the logits within the equivalence tolerance of the base ({unmoved}), so the "
             "comparison below would hold vacuously"
         )
-        result = check_weight_equivalence(forward, lambda: weight_form(suite.module, recipe), activation_form)
+        result = check_weight_equivalence(forward, lambda: weight_form(suite.module, treatment), activation_form)
         assert result.equivalent, f"the weight form and the activation form differ on {suite.backend_name}: {result}"
         assert torch.equal(forward(), base), "taking the output rejection's weight form back did not restore the base"
         assert not any(isinstance(m, WeightEdit) for m in suite.module.modules()), "a weight edit is still applied"
-        other = load_recipe(
+        other = load_treatment(
             self._output_rejection_document(suite, basis, fraction=self.OUTPUT_REJECTION_MISMATCH)
-        ).recipe
+        ).treatment
         mismatched = check_weight_equivalence(forward, lambda: weight_form(suite.module, other), activation_form)
         assert not mismatched.equivalent, f"a weight form removing half the span matched a full rejection: {mismatched}"
         assert torch.equal(forward(), base), "taking the mismatched weight form back did not restore the base logits"
@@ -1150,13 +1150,13 @@ class ModelBackendConformance:
         reports the two forms equivalent, on logits of non-zero magnitude."""
         import interpretune as it
         from interpretune import AnalysisCfg
-        from interpretune.analysis.venngram import load_recipe
+        from interpretune.analysis.venngram import load_treatment
 
         document = self._output_rejection_document(
             suite, self._output_rejection_basis(suite), fraction=self.OUTPUT_REJECTION_FRACTION
         )
-        self._require_output_side(suite, load_recipe(document).recipe)
-        store = suite.run(AnalysisCfg(target_op=it.weight_equivalence_check, run_inputs={"recipe": document}))
+        self._require_output_side(suite, load_treatment(document).treatment)
+        store = suite.run(AnalysisCfg(target_op=it.weight_equivalence_check, run_inputs={"treatment": document}))
         rows = list(zip(store["we_equivalent"], store["we_max_abs_diff"], store["we_max_abs"]))
         assert rows, "the op wrote no rows"
         for i, (equivalent, diff, magnitude) in enumerate(rows):

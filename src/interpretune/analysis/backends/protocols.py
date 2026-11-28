@@ -264,7 +264,7 @@ class SupportsFeatureInterventions(Protocol):
         """The clean feature activations over ``prompt``, indexed ``[layer, position, feature]``.
 
         Only meaningful where the record declares ``captures_clean_activations``; a backend declaring it does not
-        raises. The capture is what a value relative to a feature's clean activation (a recipe's feature ``add`` or
+        raises. The capture is what a value relative to a feature's clean activation (a treatment's feature ``add`` or
         ``scale``) is computed from.
         """
         ...
