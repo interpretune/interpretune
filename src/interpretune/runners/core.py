@@ -838,6 +838,10 @@ class SessionRunner:
     """A barebones trainer that can be used to orchestrate training when no adapter is specified during ITSession
     composition."""
 
+    # whether a replica's shard ranks (``fsdp_shard_size``) take the same batches and compute them together: the
+    # training and test loops give every rank its own data (see ``DistributedRun.shard_lockstep``)
+    shard_lockstep = False
+
     def __init__(self, run_cfg: SessionRunnerCfg | dict[str, Any], *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.run_cfg = run_cfg if isinstance(run_cfg, SessionRunnerCfg) else SessionRunnerCfg(**run_cfg)
@@ -871,7 +875,9 @@ class SessionRunner:
         """
         # Unless overridden we dispatch the trainer-independent `it_init`
         assert self.run_cfg.it_session is not None, "Expected ITSession object"
-        self.dist_run = resolve_placement(self.run_cfg.placement)
+        self.dist_run = resolve_placement(
+            self.run_cfg.placement, shard_size=self.run_cfg.fsdp_shard_size, shard_lockstep=self.shard_lockstep
+        )
         if self.dist_run is None:
             it_init(**self.run_cfg.it_session)
             return

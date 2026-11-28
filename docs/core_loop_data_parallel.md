@@ -234,6 +234,31 @@ spreads an analysis over the ranks when the model fits each of them. It adds thr
 A module whose submodules the analysis calls directly needs them as units of their own in `fsdp_plan`, as under the
 core loops.
 
+### HSDP: `fsdp_shard_size`
+
+Under `ddp`, `fsdp_shard_size` shards each replica across that many ranks: the `(replicate, shard)` mesh becomes
+`(N / k, k)` for $N$ ranks and a shard size $k$, which must divide $N$. One (the default) is pure replication; $k = N$
+is one replica sharded across every rank.
+
+```yaml
+run_cfg:
+  placement: ddp
+  fsdp_shard_size: 2
+  fsdp_plan:
+    class:GPT2Block: {}
+```
+
+- **The core loops** give every rank its own data, as HSDP training does: gradients are reduced within each replica's
+  shard ranks and averaged across the replicas, so four ranks with `fsdp_shard_size: 2` train exactly as four
+  replicating ranks do, step for step.
+- **The analysis runner** makes each replica's shard ranks a lockstep group: they take the same batches and make every
+  call together, since a step's number of module calls can depend on its data and their all-gathers must match. Each
+  replica takes one share of the batch sequence (every second batch, for two replicas), the group's first rank writes
+  its share, and rank 0 merges the shares into the store one process would write, which every rank returns. Ops with
+  cross-batch `op_state` keep their one-process values as above.
+
+`fsdp_shard_size` is refused under any other placement.
+
 ## Models larger than one rank's accelerator
 
 By default every rank builds the whole model before it is sharded or split, so each rank must fit it once. For a model
@@ -540,6 +565,5 @@ its tensors are artifacts until then).
   only): TransformerLens and plain nnsight compositions build their models their own way and refuse it at construction
   (tracked in [interpretune#882](https://github.com/interpretune/interpretune/issues/882)).
 
-The design, and the work that remains for the analysis runner (FSDP2 shard dimensions above one), is tracked in
-[interpretune#803](https://github.com/interpretune/interpretune/issues/803). Splitting one prompt's attribution across
+The design is tracked in [interpretune#803](https://github.com/interpretune/interpretune/issues/803). Splitting one prompt's attribution across
 ranks is [interpretune#1274](https://github.com/interpretune/interpretune/issues/1274).

@@ -136,6 +136,7 @@ class _DataModule:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--shard-size", type=int, default=1, help="ranks each replica is sharded across (HSDP)")
     args = parser.parse_args()
 
     from datasets import Features, Sequence, Value
@@ -146,7 +147,7 @@ def main() -> None:
 
     runner_cfg.init_analysis_cfgs = lambda *a, **k: None  # the stand-in config is already applied
     columns = {"examples": Sequence(Value("int64")), "x": Sequence(Value("float32")), "running": Value("float32")}
-    run = resolve_placement("ddp")
+    run = resolve_placement("ddp", shard_size=args.shard_size, shard_lockstep=True)
     assert run is not None
     init_process_group(run)
     out_dir = Path(args.out_dir)

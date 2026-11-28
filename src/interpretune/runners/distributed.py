@@ -28,12 +28,16 @@ module is placed before its optimizers are built. Each rank's loaders are rebuil
 loops average logged metrics across ranks, so callbacks, lr schedulers and transition policies see one global value on
 every rank (ranks that disagree on a phase transition deadlock at the next collective).
 
-The analysis runner (``AnalysisRunnerCfg.placement``) takes ``single`` and ``tp``. A run's ranks fall into lockstep
-groups, whose ranks see the same batches and make every call together, and data shares, each taking its own part of the
-dataset (:attr:`DistributedRun.lockstep_size`, :attr:`DistributedRun.data_shares`): under ``tp`` one group of every
-rank and one share, under ``ddp`` and ``fsdp2`` one rank per group and one share per rank. The first rank of a group
-writes its outputs (:attr:`DistributedRun.writes_outputs`). Code that reads a weight directly, outside the module call
-that would hand it on whole, reads it through :func:`whole_tensor`.
+Under ``ddp``, ``fsdp_shard_size`` (:attr:`DistributedRun.shard_size`) above one makes the mesh's shard dimension that
+size, so each replica is sharded across that many ranks (HSDP); the core loops still give every rank its own data.
+
+The analysis runner (``AnalysisRunnerCfg.placement``) takes ``single``, ``tp`` and ``ddp``. A run's ranks fall into
+lockstep groups, whose ranks see the same batches and make every call together, and data shares, each taking its own
+part of the dataset (:attr:`DistributedRun.lockstep_size`, :attr:`DistributedRun.data_shares`): under ``tp`` one group
+of every rank and one share; under ``ddp`` one share per replica, whose ranks form a group (one rank each unless
+``fsdp_shard_size`` shards the replica); and under ``fsdp2`` in the core loops one rank per group and one share per
+rank. The first rank of a group writes its outputs (:attr:`DistributedRun.writes_outputs`). Code that reads a weight
+directly, outside the module call that would hand it on whole, reads it through :func:`whole_tensor`.
 
 Every combination this module cannot vouch for is refused by name: a placement that does not match the launch, a rank
 whose parameters span several devices (a layer split under data parallelism), two ranks on one accelerator, a parameter
@@ -81,6 +85,11 @@ class DistributedRun:
         devices: Each rank's device, by rank, recorded when the module is placed (part of the run's provenance: a run
             whose ranks shared one accelerator would otherwise read as data parallel).
         mesh: The ``DeviceMesh`` the module was sharded or parallelized over.
+        shard_size: Under ``ddp``, how many ranks each replica is sharded across (the mesh's shard dimension): one is
+            pure replication, more is HSDP.
+        shard_lockstep: Whether the ranks of one shard group take the same batches and make every call together, as
+            the analysis runner needs (its steps make data-dependent numbers of calls, so ranks whose collectives must
+            match cannot take different batches). The core loops leave it off, so every rank takes its own data.
     """
 
     placement: str
@@ -89,6 +98,8 @@ class DistributedRun:
     world_size: int
     devices: tuple[str, ...] = ()
     mesh: Any = field(default=None, repr=False)
+    shard_size: int = 1
+    shard_lockstep: bool = False
 
     @property
     def data_parallel(self) -> bool:
@@ -98,22 +109,37 @@ class DistributedRun:
 
     @property
     def data_shares(self) -> int:
-        """How many disjoint shares the dataset is divided into: one per rank under a data-parallel placement, one
-        for the whole run under ``tp``, whose ranks see the same batches."""
-        return self.world_size if self.data_parallel else 1
+        """How many disjoint shares the dataset is divided into: one per rank under a data-parallel placement (one
+        per replica when :attr:`shard_lockstep` groups each replica's shard ranks), one for the whole run under
+        ``tp``, whose ranks see the same batches."""
+        if not self.data_parallel:
+            return 1
+        return self.world_size // self.shard_size if self.shard_lockstep else self.world_size
 
     @property
     def data_index(self) -> int:
         """Which of the :attr:`data_shares` this rank takes."""
-        return self.rank if self.data_parallel else 0
+        if not self.data_parallel:
+            return 0
+        return self.rank // self.shard_size if self.shard_lockstep else self.rank
 
     @property
     def lockstep_size(self) -> int:
         """How many ranks share each batch and make every call on it together: the ranks of one lockstep group.
 
-        One under a data-parallel placement, where each rank computes its own batches, and every rank under ``tp``.
+        One under a data-parallel placement, where each rank computes its own batches (a replica's shard ranks when
+        :attr:`shard_lockstep` groups them), and every rank under ``tp``.
         """
         return self.world_size // self.data_shares
+
+    @property
+    def lockstep_group(self) -> Any:
+        """The process group of this rank's lockstep group, for collectives only its ranks make: ``None`` (the
+        default group) when the group is every rank or this rank alone, else the mesh's shard dimension."""
+        if self.lockstep_size in (1, self.world_size):
+            return None
+        assert self.mesh is not None, "a lockstep group of some ranks is the placed mesh's shard dimension"
+        return self.mesh["shard"].get_group()
 
     @property
     def writes_outputs(self) -> bool:
@@ -148,13 +174,15 @@ class DistributedRun:
             dist.barrier()
 
 
-def resolve_placement(placement: str, env: Mapping[str, str] | None = None) -> DistributedRun | None:
+def resolve_placement(
+    placement: str, env: Mapping[str, str] | None = None, shard_size: int = 1, shard_lockstep: bool = False
+) -> DistributedRun | None:
     """This process's :class:`DistributedRun` under ``placement``, or ``None`` for ``single``.
 
     Raises:
         MisconfigurationException: If ``placement`` is unknown, ``single`` is asked for in one of several ranks (each
             would train its own copy on the whole dataset), a data-parallel placement is asked for with fewer than two
-            ranks, or the launcher set no ``RANK`` or ``LOCAL_RANK``.
+            ranks, the launcher set no ``RANK`` or ``LOCAL_RANK``, or ``shard_size`` does not divide the ranks.
     """
     env = os.environ if env is None else env
     if placement not in PLACEMENTS:
@@ -178,7 +206,19 @@ def resolve_placement(placement: str, env: Mapping[str, str] | None = None) -> D
             f"Placement '{placement}' found WORLD_SIZE={world_size} but no {' or '.join(missing)}: launch with"
             " torchrun, which sets all three."
         )
-    return DistributedRun(placement, int(env["RANK"]), int(env["LOCAL_RANK"]), world_size)
+    if shard_size < 1 or world_size % shard_size:
+        raise MisconfigurationException(
+            f"`fsdp_shard_size` {shard_size} must divide the {world_size} ranks, so that each replica is sharded across"
+            " the same number of them."
+        )
+    return DistributedRun(
+        placement,
+        int(env["RANK"]),
+        int(env["LOCAL_RANK"]),
+        world_size,
+        shard_size=shard_size,
+        shard_lockstep=shard_lockstep,
+    )
 
 
 def _destroy_process_group() -> None:
@@ -610,7 +650,8 @@ def place_module(
     kept_params = {n: p.detach().clone() for n, p in _beside_load_target(module).items()} if on_meta else {}
     device_type = torch.device(run.devices[run.rank]).type
     if run.placement == "ddp":
-        mesh = init_device_mesh(device_type, (run.world_size, 1), mesh_dim_names=("replicate", "shard"))
+        shape = (run.world_size // run.shard_size, run.shard_size)
+        mesh = init_device_mesh(device_type, shape, mesh_dim_names=("replicate", "shard"))
     else:
         mesh = init_device_mesh(device_type, (run.world_size,), mesh_dim_names=("shard",))
     if units or fsdp_default_kwargs:

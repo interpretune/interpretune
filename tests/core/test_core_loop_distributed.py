@@ -56,6 +56,26 @@ def _run(rank: int, world_size: int = 2, placement: str = "ddp") -> DistributedR
 
 
 class TestResolvePlacement:
+    def test_a_shard_size_must_divide_the_ranks(self):
+        env = {"WORLD_SIZE": "4", "RANK": "1", "LOCAL_RANK": "1"}
+        with pytest.raises(MisconfigurationException, match="must divide the 4 ranks"):
+            resolve_placement("ddp", env=env, shard_size=3)
+        run = resolve_placement("ddp", env=env, shard_size=2)
+        assert run is not None and run.shard_size == 2 and not run.shard_lockstep
+
+    @pytest.mark.parametrize(
+        ("lockstep", "shares", "indices", "group", "writers"),
+        [(False, 4, [0, 1, 2, 3], 1, [True] * 4), (True, 2, [0, 0, 1, 1], 2, [True, False, True, False])],
+        ids=["core_loops", "analysis_runner"],
+    )
+    def test_hsdp_shard_ranks_are_a_lockstep_group_only_for_the_analysis_runner(
+        self, lockstep, shares, indices, group, writers
+    ):
+        runs = [DistributedRun("ddp", r, r, 4, shard_size=2, shard_lockstep=lockstep) for r in range(4)]
+        assert {run.data_shares for run in runs} == {shares} and {run.lockstep_size for run in runs} == {group}
+        assert [run.data_index for run in runs] == indices
+        assert [run.writes_outputs for run in runs] == writers
+
     def test_single_without_a_launcher_has_no_run(self):
         assert resolve_placement("single", env={}) is None
 
@@ -132,6 +152,14 @@ class TestResolvePlacement:
     def test_analysis_runner_takes_tp_and_ddp(self, placement):
         session = MagicMock()
         assert AnalysisRunnerCfg(it_session=session, placement=placement).placement == placement
+
+    @pytest.mark.parametrize("placement", ["single", "fsdp2", "tp"])
+    def test_fsdp_shard_size_is_for_ddp_only(self, placement):
+        with pytest.raises(MisconfigurationException, match=f"but the placement is '{placement}'"):
+            SessionRunnerCfg(module=MagicMock(), datamodule=MagicMock(), placement=placement, fsdp_shard_size=2)
+        with pytest.raises(MisconfigurationException, match="must be at least 1"):
+            SessionRunnerCfg(module=MagicMock(), datamodule=MagicMock(), placement="ddp", fsdp_shard_size=0)
+        assert AnalysisRunnerCfg(it_session=MagicMock(), placement="ddp", fsdp_shard_size=2).fsdp_shard_size == 2
 
     @pytest.mark.parametrize("placement", ["single", "ddp", "fsdp2"])
     def test_shard_latents_is_for_tp_only(self, placement):
@@ -519,7 +547,7 @@ class TestPlacementChecks:
             SessionRunnerCfg(module=MagicMock(), datamodule=MagicMock(), fsdp_default_kwargs={"x": 1})
 
 
-def _launch(placement: str, out_dir: Path, *extra: str, devices: str = "") -> None:
+def _launch(placement: str, out_dir: Path, *extra: str, devices: str = "", nproc: int = 2) -> None:
     env = {k: v for k, v in os.environ.items() if k not in ("WORLD_SIZE", "RANK", "LOCAL_RANK")}
     # the worker imports `tests.*` and the test tree's bare modules, which a subprocess finds only through PYTHONPATH
     env["PYTHONPATH"] = os.pathsep.join(
@@ -532,7 +560,7 @@ def _launch(placement: str, out_dir: Path, *extra: str, devices: str = "") -> No
     if placement == "single":
         cmd = [sys.executable, *worker]
     else:
-        cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", "2", *worker]
+        cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", str(nproc), *worker]
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
     assert proc.returncode == 0, f"{placement} run failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
 
@@ -583,6 +611,40 @@ def test_two_rank_core_loop_matches_global_batch(placement, extra, global_batch_
         n_units = 3 if placement == "fsdp2" else 1
         assert len(record["fsdp_units"]) == n_units and "" in record["fsdp_units"]
     assert global_batch_reference["param_types"] == ["Parameter"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="four gloo ranks under torch.distributed.run, on Linux only")
+@pytest.mark.skipif(not dist.is_available(), reason="torch.distributed is unavailable")
+@pytest.mark.skipif(not _FTS_AVAILABLE, reason="the FSDP2 plan grammar is finetuning-scheduler's")
+def test_four_rank_hsdp_core_loop_matches_four_rank_replication(tmp_path):
+    """Under 'ddp' with ``fsdp_shard_size=2`` (HSDP over a two-by-two mesh) four ranks, each on its own data, train
+    exactly as four replicating ranks do, step for step, with each block sharded across its pair.
+
+    The first step's mean loss is one process's on the combined batch. Four ranks of two examples do not divide the
+    dataset's last global batch, so ``DistributedSampler`` pads it and the later steps are compared with four
+    replicating ranks rather than with one process: replication and HSDP must agree on every step.
+    """
+    reference_dir = tmp_path / "reference"
+    reference_dir.mkdir()
+    _launch("single", reference_dir, "--world-size", "4")
+    reference = json.loads((reference_dir / "single_rank0.json").read_text(encoding="utf-8"))
+
+    def mean_losses(name: str, *extra: str) -> tuple[list[float], list[dict]]:
+        run_dir = tmp_path / name
+        run_dir.mkdir()
+        _launch("ddp", run_dir, *BLOCK_PLAN, *extra, nproc=4)
+        records = [json.loads((run_dir / f"ddp_rank{rank}.json").read_text(encoding="utf-8")) for rank in range(4)]
+        return [sum(step) / 4 for step in zip(*(record["losses"] for record in records))], records
+
+    replicated, _ = mean_losses("replicated")
+    hsdp, records = mean_losses("hsdp", "--fsdp-shard-size", "2")
+    assert len(hsdp) == len(replicated) == len(reference["losses"]) >= 2
+    assert hsdp[0] == pytest.approx(reference["losses"][0], rel=1e-5)
+    assert hsdp == pytest.approx(replicated, rel=1e-6)
+    # every rank took its own data: the four ranks' first losses are not all one value
+    assert len({round(record["losses"][0], 6) for record in records}) > 1
+    for record in records:
+        assert record["param_types"] == ["DTensor"] and len(record["fsdp_units"]) == 3
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="two gloo ranks under torch.distributed.run, on Linux only")
@@ -1898,16 +1960,18 @@ def test_batch_share_takes_every_nth_batch_without_padding():
     assert [len(BatchShare(batches, index, 2)) for index in range(2)] == [3, 2]
 
 
-def _launch_ddp_analysis(out_dir: Path, worker_path: Path = DDP_ANALYSIS_WORKER) -> list[dict]:
+def _launch_ddp_analysis(
+    out_dir: Path, worker_path: Path = DDP_ANALYSIS_WORKER, *extra: str, nproc: int = 2
+) -> list[dict]:
     out_dir.mkdir()
     env = {k: v for k, v in os.environ.items() if k not in ("WORLD_SIZE", "RANK", "LOCAL_RANK")}
     env["CUDA_VISIBLE_DEVICES"] = ""
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(REPO_ROOT), env.get("PYTHONPATH")) if p)
-    worker = [str(worker_path), "--out-dir", str(out_dir)]
-    cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", "2", *worker]
+    worker = [str(worker_path), "--out-dir", str(out_dir), *extra]
+    cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", str(nproc), *worker]
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
     assert proc.returncode == 0, f"ddp analysis run failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
-    return [json.loads((out_dir / f"rank{rank}.json").read_text(encoding="utf-8")) for rank in range(2)]
+    return [json.loads((out_dir / f"rank{rank}.json").read_text(encoding="utf-8")) for rank in range(nproc)]
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="two gloo ranks under torch.distributed.run, on Linux only")
@@ -1946,17 +2010,48 @@ def test_two_rank_ddp_analysis_merges_shares_into_the_one_process_store(tmp_path
         assert "Leave `dataset_fingerprint`" in record["refusals"]["fingerprint"]
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="four gloo ranks under torch.distributed.run, on Linux only")
+@pytest.mark.skipif(not dist.is_available(), reason="torch.distributed is unavailable")
+@pytest.mark.skipif(not _FTS_AVAILABLE, reason="the FSDP2 plan grammar is finetuning-scheduler's")
+def test_four_rank_hsdp_analysis_shares_each_replica_across_its_lockstep_group(tmp_path):
+    """Under 'ddp' with ``fsdp_shard_size=2`` on four ranks (HSDP), each replica's layer is sharded across a pair
+    of ranks that take the same batches, the two replicas take the two shares, and the merged store is the one
+    process writes, row for row, on every rank.
+
+    Every forward pass all-gathers the layer within its pair, so a pair whose ranks took different batches would wait
+    forever, as would a broadcast spanning both pairs.
+    """
+    records = _launch_ddp_analysis(tmp_path / "run", DDP_ANALYSIS_WORKER, "--shard-size", "2", nproc=4)
+    reference = records[0]["reference"]
+    assert reference["batch_idx"] == [0, 1, 2, 3, 4]
+    reference_out = records[0]["reference_metrics"][0]["out"]
+    assert [r["data_index"] for r in records] == [0, 0, 1, 1]
+    for record in records:
+        assert record["mesh_shape"] == [2, 2] and record["lockstep_size"] == 2
+        assert record["param_types"] == ["DTensor"] and record["local_weight_rows"] == 2  # half of the layer's 4
+        assert record["ordered"] == reference, "the merged store is the one-process store"
+        assert [m["out"] for m in record["ordered_metrics"]] == pytest.approx([reference_out]), "each share once"
+        assert record["shuffled"] == records[0]["shuffled"]
+        assert record["shuffled"]["batch_idx"] == [0, 1, 2, 3, 4] * 2
+        assert record["limited"]["batch_idx"] == [0, 1, 2]
+        assert record["share_dirs_left"] == []
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="two gloo ranks under torch.distributed.run, on Linux only")
 @pytest.mark.skipif(not dist.is_available(), reason="torch.distributed is unavailable")
 @pytest.mark.skipif(not _FTS_AVAILABLE, reason="the FSDP2 plan grammar is finetuning-scheduler's")
-def test_two_rank_ddp_keeps_cross_batch_op_state_exact(tmp_path):
+@pytest.mark.parametrize(
+    ("extra", "nproc"), [((), 2), (("--shard-size", "2"), 4)], ids=["two_rank_ddp", "four_rank_hsdp"]
+)
+def test_two_rank_ddp_keeps_cross_batch_op_state_exact(tmp_path, extra, nproc):
     """An op whose state runs across batches gives every row its one-process value under 'ddp': replayed after the
     merge when it is the composition's last op, and run in a serial prefix pass when a later op reads its output.
 
     Each rank's own running total differs from one process's after the first batch (3 and 2 of 5 batches), so neither
-    store could match without the mechanism.
+    store could match without the mechanism. Under HSDP (four ranks in two lockstep pairs) only each pair's writing rank
+    reports its share and recorded inputs, and the replay still sees every batch once.
     """
-    records = _launch_ddp_analysis(tmp_path / "run", DDP_OP_STATE_WORKER)
+    records = _launch_ddp_analysis(tmp_path / "run", DDP_OP_STATE_WORKER, *extra, nproc=nproc)
     for name in ("terminal", "consumed"):
         reference = records[0][f"{name}_reference"]
         assert len(reference["running"]) == 5

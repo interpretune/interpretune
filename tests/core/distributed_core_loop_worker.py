@@ -184,6 +184,7 @@ def main() -> None:
     parser.add_argument("--latent-site", default=None, help="splice a latent model at this module path")
     parser.add_argument("--transcoder-site", default=None, help="splice a transcoder over this module")
     parser.add_argument("--shard-latents", action="store_true", help="under 'tp', shard latent models across ranks")
+    parser.add_argument("--fsdp-shard-size", type=int, default=1, help="under 'ddp', ranks per replica (HSDP)")
     parser.add_argument("--intervention-site", default=None, help="add a learned vector to this block's output")
     parser.add_argument(
         "--addressed",
@@ -301,6 +302,7 @@ def main() -> None:
         fsdp_default_kwargs=args.fsdp_default_kwargs,
         tp_plan=args.tp_plan,
         shard_latents=args.shard_latents,
+        fsdp_shard_size=args.fsdp_shard_size,
         resume_from=args.resume_from,
     )
     out_path = out_dir / f"{args.out_name or args.placement}_rank{rank}.json"
