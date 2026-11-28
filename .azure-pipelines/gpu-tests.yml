@@ -200,3 +200,40 @@ jobs:
             mode: ${{ parameters.mode }}
             extended: ${{ parameters.extended }}
             jobClass: ci-any-vendor
+
+  # A714 campaign probe: one read-only GPU census through the same admission path as the pytest job.
+  - template: templates/it-gpu-job.yml
+    parameters:
+      jobName: a714probe
+      displayName: 'A714 GPU census'
+      vendor: any
+      jobClass: ci-any-vendor
+      images: ${{ parameters.images }}
+      timeoutInMinutes: 30
+      steps:
+        - bash: |
+            set +e
+            echo A714BEGIN
+            date -u
+            id
+            hostname
+            nproc
+            tr '\0' ' ' < /proc/self/cmdline; echo
+            nvidia-smi -L
+            nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version,pci.bus_id --format=csv,noheader
+            echo COUNT=$(nvidia-smi -L 2>/dev/null | wc -l)
+            ls -l /dev/nvidia* 2>/dev/null
+            ldconfig -p | grep -E 'libcuda|libnvidia'
+            for d in /sys/bus/pci/devices/*; do v=$(cat "$d/vendor" 2>/dev/null); [ "$v" = "0x10de" ] && echo "A714_PCI $(basename "$d") vendor=$v device=$(cat "$d/device" 2>/dev/null) class=$(cat "$d/class" 2>/dev/null)"; done
+            nvidia-smi pci.device_id 2>/dev/null
+            cat /proc/driver/nvidia/version 2>/dev/null
+            nvidia-smi --query-gpu=uuid --format=csv,noheader > /tmp/a714_s1 2>/dev/null
+            sleep 250
+            echo A714_S2
+            date -u
+            nvidia-smi -L
+            nvidia-smi --query-gpu=uuid --format=csv,noheader
+            diff <(nvidia-smi --query-gpu=uuid --format=csv,noheader 2>/dev/null) /tmp/a714_s1 >/dev/null 2>&1 && echo CENSUS_IDENTICAL
+            echo A714END
+          displayName: 'A714 five-key GPU battery'
+          condition: succeededOrFailed()
