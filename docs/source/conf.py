@@ -149,6 +149,8 @@ intersphinx_mapping = {
     "python": ("https://docs.python.org/3", None),
     "torch": ("https://docs.pytorch.org/docs/stable/", None),
     "numpy": ("https://numpy.org/doc/stable/", None),
+    # The examples subproject: usage pages link the tutorials that use them.
+    "examples": (f"{EXAMPLES_DOCS}/", None),
 }
 
 # Theme: vanilla pydata-sphinx-theme for the bootstrap. Swap point for the planned
