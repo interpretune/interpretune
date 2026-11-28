@@ -7,6 +7,7 @@ pydata-sphinx-theme>=0.16.1
 myst-nb>=1.2.0  # supersedes myst-parser (pulls it in): renders the example notebooks; execution stays OFF (nb_execution_mode)
 linkify-it-py>=2.0
 sphinx-copybutton>=0.5
+sphinx-reredirects>=1.0  # forwards the notebook pages these docs used to carry to the examples subproject
 sphinx-autodoc-typehints>=3.0
 # Light runtime deps installed REAL (used in runtime type unions / import-time surfaces that mocks break)
 # Keep in sync with pyproject.toml, which carries the full rationale. Floor >=4.49.0: `instantiate`

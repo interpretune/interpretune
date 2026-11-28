@@ -328,6 +328,7 @@ docs = [
     "myst-nb >= 1.2.0",  # supersedes myst-parser; renders example notebooks with execution off
     "linkify-it-py >= 2.0",
     "sphinx-copybutton >= 0.5",
+    "sphinx-reredirects >= 1.0",  # forwards the old notebook pages to the examples subproject
     "sphinx-autodoc-typehints >= 3.0",
 ]
 

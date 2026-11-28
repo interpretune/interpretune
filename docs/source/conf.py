@@ -28,6 +28,7 @@ extensions = [
     # suffix. Do NOT also list myst_parser — registering both raises an extension conflict.
     "myst_nb",
     "sphinx_copybutton",
+    "sphinx_reredirects",
     "sphinx_autodoc_typehints",
 ]
 
@@ -100,6 +101,36 @@ myst_dmath_allow_digits = False
 nb_execution_mode = "off"
 nb_merge_streams = True
 
+# These docs rendered the example notebooks at `notebooks/<lane>/<name>.html` until they moved to the examples
+# subproject. Each old page now forwards to the same tutorial there (keeping any `#anchor`), so links already shared
+# keep working.
+EXAMPLES_DOCS = "https://interpretune.org/projects/examples/en/latest"
+_MOVED_NOTEBOOK_PAGES = (
+    "attribution_analysis/attribution_analysis",
+    "bsf_blocks/bsf_blocks",
+    "circuit_tracer_examples/attention_attribution_analysis",
+    "circuit_tracer_examples/circuit_tracer_adapter_example_basic",
+    "circuit_tracer_examples/concept_direction_latent_dynamics",
+    "circuit_tracer_examples/ct_analysis_backend_demo",
+    "circuit_tracer_examples/ct_concept_steering_demo",
+    "circuit_tracer_examples/ct_concept_steering_demo_local_np",
+    "circuit_tracer_examples/jspace_workspace_demo",
+    "example_op_collections/bundled_ops_hub_optin",
+    "example_op_collections/op_collection_example",
+    "gradient_readouts/gradient_readouts",
+    "interp_engine_example/interp_engine_hub_adapter",
+    "neuron_communities/neuron_communities_replication",
+    "neuron_finder/neuron_finder",
+    "neuronpedia_example/circuit_tracer_w_neuronpedia_example",
+    "quickstart/cpu_quickstart",
+    "runners/runner_flexibility_demo",
+    "saelens_adapter_example/saelens_adapter_example",
+    "sasa_blocks/sasa_blocks_frames_charts",
+    "shared_analysis/shared_analysis_roundtrip",
+    "tuning/role_kinds_tuning",
+)
+redirects = {f"notebooks/{page}": f"{EXAMPLES_DOCS}/notebooks/{page}.html" for page in _MOVED_NOTEBOOK_PAGES}
+
 # linkcheck (scheduled, non-blocking -- see .github/workflows/docs-linkcheck.yml). Ignores are for
 # hosts that reject non-browser clients, not for links we doubt: Colab 403s bot traffic outright,
 # and the local-Neuronpedia walkthrough necessarily names endpoints that only exist on that host.
@@ -137,6 +168,8 @@ html_theme_options = {
     # instead of an inline copy of the navigation, so the sidebar is the single place nav lives.
     "show_nav_level": 0,
     "navigation_with_keys": False,
+    # The tutorials are the examples subproject, one site with these docs.
+    "external_links": [{"name": "Examples", "url": "https://interpretune.org/projects/examples/"}],
 }
 # Global site navigation in the primary sidebar on EVERY page (including the landing page):
 # the theme's stock sidebar-nav-bs renders only the active top-level section (empty at the root),
