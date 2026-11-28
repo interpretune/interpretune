@@ -7,7 +7,7 @@ import pytest
 pytest.importorskip("venngram", reason="the venngram extra is not installed")
 
 from interpretune.analysis.backends.capabilities import InterventionSupport
-from interpretune.analysis.venngram import check_recipe, require_supported, support_mapping, venngram_support
+from interpretune.analysis.venngram import check_treatment, require_supported, support_mapping, venngram_support
 from interpretune.utils import MisconfigurationException
 
 BOOK = {
@@ -27,8 +27,8 @@ class _Capture:
 CONCEPT = {"values": [1.0, 0.0, 0.0, 0.0], "shape": [4], "basis": "jlens_folded"}
 
 
-def _recipe(operands=None, **stage):
-    from interpretune.analysis.venngram import load_recipe
+def _treatment(operands=None, **stage):
+    from interpretune.analysis.venngram import load_treatment
     from interpretune.testing.venngram_books import treatment_book
 
     doc = {
@@ -39,7 +39,7 @@ def _recipe(operands=None, **stage):
     }
     if operands:
         doc["operands"] = operands
-    return load_recipe(treatment_book(doc)).recipe
+    return load_treatment(treatment_book(doc)).treatment
 
 
 def _support(capture=True):
@@ -76,25 +76,27 @@ class TestDerivedSupport:
         assert _support(capture=False).sites is None
 
 
-class TestCheckRecipe:
+class TestCheckTreatment:
     def test_a_unit_dose_add_at_a_capturable_site_is_supported(self):
-        recipe = _recipe(site="mlp.hook_out", ops=[{"op": "add", "target": {"set": "chess"}, "value": {"dose": 0.8}}])
-        assert check_recipe(recipe, _support()) == []
-        require_supported(recipe, _support())
+        treatment = _treatment(
+            site="mlp.hook_out", ops=[{"op": "add", "target": {"set": "chess"}, "value": {"dose": 0.8}}]
+        )
+        assert check_treatment(treatment, _support()) == []
+        require_supported(treatment, _support())
 
     def test_the_mlp_hidden_input_site_is_refused_by_name(self):
-        """The known gap (#887): recipes spell the MLP hidden activation's input `mlp.out.hook_in`, which no point
-        names yet, so it is refused rather than guessed at."""
-        recipe = _recipe(
+        """The known gap (#887): treatments spell the MLP hidden activation's input `mlp.out.hook_in`, which no
+        point names yet, so it is refused rather than guessed at."""
+        treatment = _treatment(
             site="mlp.out.hook_in", ops=[{"op": "add", "target": {"set": "chess"}, "value": {"dose": 0.8}}]
         )
-        refusals = check_recipe(recipe, _support())
+        refusals = check_treatment(treatment, _support())
         assert any("mlp.out.hook_in" in r and "not one this consumer reaches" in r for r in refusals)
         with pytest.raises(MisconfigurationException, match="asks for more than interpretune honours"):
-            require_supported(recipe, _support())
+            require_supported(treatment, _support())
 
     def test_operand_ops_at_a_layered_site_are_supported(self):
-        recipe = _recipe(
+        treatment = _treatment(
             operands={"concept": CONCEPT},
             site="blocks.3.mlp.hook_out",
             ops=[
@@ -102,27 +104,27 @@ class TestCheckRecipe:
                 {"op": "scale", "value": {"dose": 2}},
             ],
         )
-        assert check_recipe(recipe, _support()) == []
+        assert check_treatment(treatment, _support()) == []
 
     def test_a_unit_replace_is_supported(self):
-        unit_replace = _recipe(
+        unit_replace = _treatment(
             site="mlp.out.hook_in", ops=[{"op": "replace", "target": {"set": "chess"}, "value": {"dose": 2.0}}]
         )
-        assert check_recipe(unit_replace, _support(capture=False)) == []
+        assert check_treatment(unit_replace, _support(capture=False)) == []
         require_supported(unit_replace, _support(capture=False))
 
     def test_untranslatable_ops_are_refused(self):
-        layer_free = _recipe(
+        layer_free = _treatment(
             operands={"concept": CONCEPT}, site="mlp.hook_out", ops=[{"op": "reject", "operand": "concept"}]
         )
-        assert any("names no layer" in r for r in check_recipe(layer_free, _support()))
-        other_basis = _recipe(
+        assert any("names no layer" in r for r in check_treatment(layer_free, _support()))
+        other_basis = _treatment(
             operands={"concept": {**CONCEPT, "basis": "unfolded"}},
             site="blocks.3.mlp.hook_out",
             ops=[{"op": "reject", "operand": "concept"}],
         )
-        assert any("basis `unfolded`, which is not supported" in r for r in check_recipe(other_basis, _support()))
-        assert check_recipe(other_basis, venngram_support(InterventionSupport.every(), _Capture(), bases=None)) == []
+        assert any("basis `unfolded`, which is not supported" in r for r in check_treatment(other_basis, _support()))
+        assert check_treatment(other_basis, venngram_support(InterventionSupport.every(), _Capture(), bases=None)) == []
 
     def test_the_published_record_round_trips_and_conformance_agrees(self, tmp_path):
         import yaml

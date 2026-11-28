@@ -1,11 +1,11 @@
 r"""
-Fetching Recipes by Reference
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Fetching Treatments by Reference
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Wherever interpretune names a recipe, a treatment in an address book (venngram's ``treatments`` section, read as a
+Wherever interpretune takes a treatment (one of an address book's ``treatments``, read as a
 ``venngram.treatment.Treatment``), it accepts a venngram document reference
 (``<store>:<ref>[@<revision>]:<path>[#<sha256>]``, see ``venngram.store``) as well as a local path or an inline
-mapping. A fetched recipe comes back with the exact reference it resolved to, :func:`venngram.store.pin` applied,
+mapping. A fetched treatment comes back with the exact reference it resolved to, :func:`venngram.store.pin` applied,
 so a caller can record that in its provenance and reproduce the run: provenance keeps only hashes and references,
 never fetched content. Venngram retired the standalone ``kind: recipe`` document, so each source is a book carrying
 its treatments.
@@ -36,10 +36,10 @@ def _require(module: str):
 
 
 @dataclass(frozen=True)
-class FetchedRecipe:
-    """A recipe and where it came from: the exact (pinned) reference for a store fetch, else the local source."""
+class FetchedTreatment:
+    """A treatment and where it came from: the exact (pinned) reference for a store fetch, else the local source."""
 
-    recipe: Any  # venngram.treatment.Treatment, typed loosely so importing this module needs no venngram install
+    treatment: Any  # venngram.treatment.Treatment, typed loosely so importing this module needs no venngram install
     reference: str | None  #: the pinned document reference, when fetched from a store
     source: str  #: where the document was read from, for provenance (a path, or ``"<inline>"``)
 
@@ -79,14 +79,14 @@ def _read_local(path: str | Path, treatment: str | None, module: Any, catalog: A
     return _treatment(book, treatment, str(path), module, catalog)
 
 
-def load_recipe(
+def load_treatment(
     source: str | Path | Mapping[str, Any] | Any,
     *,
     treatment: str | None = None,
     module: Any = None,
     catalog: Any = None,
-) -> FetchedRecipe:
-    """Read a recipe from a document reference, a local path, a mapping, or a recipe already in hand.
+) -> FetchedTreatment:
+    """Read a treatment from a document reference, a local path, a mapping, or a treatment already in hand.
 
     Each document is a book carrying treatments (the form :func:`~interpretune.analysis.venngram.export.export_book`
     writes). A book's treatment is read by name, and a book with one treatment needs none.
@@ -107,21 +107,22 @@ def load_recipe(
     """
     treatment_mod, store = _require("venngram.treatment"), _require("venngram.store")
     if isinstance(source, treatment_mod.Treatment):
-        return FetchedRecipe(source, None, "<inline>")
+        return FetchedTreatment(source, None, "<inline>")
     if isinstance(source, Mapping):
         book = _require("venngram.book").AddressBook.from_mapping(_book_doc(source, "<inline>"))
-        return FetchedRecipe(_treatment(book, treatment, "<inline>", module, catalog), None, "<inline>")
+        return FetchedTreatment(_treatment(book, treatment, "<inline>", module, catalog), None, "<inline>")
     if isinstance(source, Path) or (isinstance(source, str) and not store.is_reference(source)):
-        return FetchedRecipe(_read_local(source, treatment, module, catalog), None, str(source))
+        return FetchedTreatment(_read_local(source, treatment, module, catalog), None, str(source))
     if isinstance(source, str):
         loaded = store.load(source)
         if isinstance(loaded, _require("venngram.book").AddressBook) and loaded.treatments:
             loaded = _treatment(loaded, treatment, source, module, catalog)
         if not isinstance(loaded, treatment_mod.Treatment):
             raise MisconfigurationException(
-                f"{source}: the fetched document is a {type(loaded).__name__} with no treatments, not a recipe."
+                f"{source}: the fetched document is a {type(loaded).__name__} with no treatments, not a treatment."
             )
-        return FetchedRecipe(loaded, str(store.pin(source)), source)
+        return FetchedTreatment(loaded, str(store.pin(source)), source)
     raise MisconfigurationException(
-        f"A recipe source must be a document reference, a path, a mapping or a Treatment, not {type(source).__name__}."
+        "A treatment source must be a document reference, a path, a mapping or a Treatment, "
+        f"not {type(source).__name__}."
     )

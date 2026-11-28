@@ -9,7 +9,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The ``weight_equivalence_check`` op: a per-neuron recipe's weight form against its activation form, on a batch.
+"""The ``weight_equivalence_check`` op: a per-neuron treatment's weight form against its activation form, on a
+batch.
 
 The op is driven directly with a tiny decoder whose view is a venngram ``MappedView`` over a schema-5 map (each row's
 ``layout`` recorded), and a backend that executes real forwards and applies the payload with the shared
@@ -44,7 +45,7 @@ from tests.core.test_tuning_weights import (  # noqa: E402
     UNMAPPED_LAYOUT,
     TinyDecoder,
     _stage_doc,
-    _stage_recipe,
+    _stage_treatment,
 )
 
 
@@ -98,15 +99,15 @@ class _Module(nn.Module):
         object.__setattr__(self, VIEW_ATTR, MappedView(self, from_document(doc), mount="model"))
 
 
-def _check(module: nn.Module, recipe) -> AnalysisBatch:
-    return concept_ops.weight_equivalence_check_impl(module, AnalysisBatch(), {"input": IDS}, 0, recipe=recipe)
+def _check(module: nn.Module, treatment) -> AnalysisBatch:
+    return concept_ops.weight_equivalence_check_impl(module, AnalysisBatch(), {"input": IDS}, 0, treatment=treatment)
 
 
 @pytest.mark.parametrize("ops", [[SCALE, SHIFT], [SHIFT, TRIPLE]], ids=["ablate-then-dose", "dose-then-scale"])
-def test_a_per_neuron_recipe_is_reported_equivalent_and_the_weights_are_left_as_they_were(ops):
+def test_a_per_neuron_treatment_is_reported_equivalent_and_the_weights_are_left_as_they_were(ops):
     module = _Module(_UnitBackend())
     base = {n: p.detach().clone() for n, p in module.named_parameters()}
-    out = _check(module, _stage_recipe(ops))
+    out = _check(module, _stage_treatment(ops))
     assert out.we_equivalent is True
     for name in ("we_max_abs_diff", "we_max_abs"):
         value = getattr(out, name)
@@ -120,12 +121,12 @@ def test_a_per_neuron_recipe_is_reported_equivalent_and_the_weights_are_left_as_
 def test_an_activation_path_that_ignores_the_payload_is_reported_not_equivalent():
     """Positive control: a backend that drops the activation form leaves the weight form's change unmatched, so an op
     that always reported agreement would fail here."""
-    out = _check(_Module(_UnitBackend(ignore_payload=True)), _stage_recipe([SCALE, SHIFT]))
+    out = _check(_Module(_UnitBackend(ignore_payload=True)), _stage_treatment([SCALE, SHIFT]))
     assert out.we_equivalent is False
     assert float(out.we_max_abs_diff) > 1e-5 + 1e-4 * float(out.we_max_abs)
 
 
-def test_a_recipe_document_is_read_as_load_recipe_reads_it():
+def test_a_treatment_document_is_read_as_load_treatment_reads_it():
     assert _check(_Module(_UnitBackend()), treatment_book(_stage_doc([SCALE, SHIFT]))).we_equivalent is True
 
 
@@ -136,30 +137,30 @@ def test_a_recipe_document_is_read_as_load_recipe_reads_it():
         ("all", "resid_post", "only unit ops at `mlp.out.hook_in`"),
     ],
 )
-def test_a_recipe_with_no_exact_weight_form_is_refused_with_the_reason_before_any_forward(tokens, site, match):
+def test_a_treatment_with_no_exact_weight_form_is_refused_with_the_reason_before_any_forward(tokens, site, match):
     backend = _UnitBackend()
-    recipe = _stage_recipe([SCALE], tokens=tokens, site=site)
-    with pytest.raises(ValueError, match=rf"weight_equivalence_check: recipe .* has no exact weight form.*{match}"):
-        _check(_Module(backend), recipe)
+    treatment = _stage_treatment([SCALE], tokens=tokens, site=site)
+    with pytest.raises(ValueError, match=rf"weight_equivalence_check: treatment .* has no exact weight form.*{match}"):
+        _check(_Module(backend), treatment)
     assert backend.forwards == 0
 
 
 def test_a_view_whose_map_records_no_layout_is_refused_naming_the_layout():
     backend = _UnitBackend()
     with pytest.raises(ValueError, match="`layout`"):
-        _check(_Module(backend, doc=UNMAPPED_LAYOUT), _stage_recipe([SCALE, SHIFT]))
+        _check(_Module(backend, doc=UNMAPPED_LAYOUT), _stage_treatment([SCALE, SHIFT]))
     assert backend.forwards == 0
 
 
-def test_a_missing_recipe_or_intervention_surface_is_refused_by_name():
-    with pytest.raises(ValueError, match="requires `recipe`"):
+def test_a_missing_treatment_or_intervention_surface_is_refused_by_name():
+    with pytest.raises(ValueError, match="requires `treatment`"):
         concept_ops.weight_equivalence_check_impl(_Module(_UnitBackend()), AnalysisBatch(), {"input": IDS}, 0)
     backend = _UnitBackend()
     backend.capabilities = frozenset()
     with pytest.raises(ValueError, match="INTERVENTION"):
-        _check(_Module(backend), _stage_recipe([SCALE, SHIFT]))
+        _check(_Module(backend), _stage_treatment([SCALE, SHIFT]))
 
 
 def test_the_site_width_is_the_unit_axis_of_mlp_outs_weight():
     module = _Module(_UnitBackend())
-    assert weight_form_site_widths(module, _stage_recipe([SCALE, SHIFT])) == {"mlp.out.hook_in": H}
+    assert weight_form_site_widths(module, _stage_treatment([SCALE, SHIFT])) == {"mlp.out.hook_in": H}

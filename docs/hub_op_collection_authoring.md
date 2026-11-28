@@ -90,7 +90,7 @@ Interpretune, and records the collection, version and revision as the
 executor's provenance. The implementation is first checked on a probe against
 the tensor-op contract (shape-preserving, out of place, differentiable in the
 activation and the operand); one that breaks a clause is refused and
-nothing registers. A recipe or another collection's `required_ops` then names
+nothing registers. A treatment or another collection's `required_ops` then names
 it like a core op. See the custom ops composition guide's tensor-op section for
 the full contract.
 

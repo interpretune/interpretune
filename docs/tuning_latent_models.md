@@ -8,7 +8,7 @@ A *latent model* models a site's activations through latents. Examples:
 - a transcoder reads one site (an MLP's input) and rewrites another (that MLP's output);
 - a block-sparse featurizer, or any other dictionary, does either.
 
-`interpretune.tuning.latents` fixes only the seam these models share. Any of them can then be attached at a site, on any backend but circuit-tracer, and scheduled by role. It provides the seam, not a recipe: which latent models tune well, and how, is still being measured, so concrete latent tuning examples will follow that work ([interpretune#812](https://github.com/interpretune/interpretune/issues/812)).
+`interpretune.tuning.latents` fixes only the seam these models share. Any of them can then be attached at a site, on any backend but circuit-tracer, and scheduled by role. It provides the seam, not a treatment: which latent models tune well, and how, is still being measured, so concrete latent tuning examples will follow that work ([interpretune#812](https://github.com/interpretune/interpretune/issues/812)).
 
 ## The seam
 
@@ -92,4 +92,4 @@ check_book_pins(book, module)             # venngram.PinMismatchError when a loa
 - **Frames:** with `catalog=`, the version of each frame the catalog declares is pinned with its latent model.
 - **`latent_models=`** lists the latent models the book names. The default is every one loaded.
 
-`book_sets(book, module)`, a configured intervention's `book`, and `load_recipe(book, module=module)` check a pinned book when they read it, and refuse one when there is no module to check it against. `export_book(..., pins=book_pins(module))` writes the pins into an exported book. A schedule's `addresses` are read by finetuning-scheduler, which asks the module's view to check each pinned book (imports included) when the schedule compiles, under both interfaces: a book whose pins differ from what the module has loaded is refused with every entry that differs. Every view interpretune attaches checks them. A view passed to `TuningScheduler` directly checks them only if it defines `check_book(book)`; `interpretune.tuning.views.check_books_of(view, module)` gives it one.
+`book_sets(book, module)`, a configured intervention's `book`, and `load_treatment(book, module=module)` check a pinned book when they read it, and refuse one when there is no module to check it against. `export_book(..., pins=book_pins(module))` writes the pins into an exported book. A schedule's `addresses` are read by finetuning-scheduler, which asks the module's view to check each pinned book (imports included) when the schedule compiles, under both interfaces: a book whose pins differ from what the module has loaded is refused with every entry that differs. Every view interpretune attaches checks them. A view passed to `TuningScheduler` directly checks them only if it defines `check_book(book)`; `interpretune.tuning.views.check_books_of(view, module)` gives it one.

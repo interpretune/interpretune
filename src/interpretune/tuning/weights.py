@@ -18,8 +18,8 @@ operands, addresses and roles are the same in both spaces:
 
 - :func:`apply_weight_patch` applies a venngram weight patch (``kind: weight_patch``, :mod:`venngram.patches`) to the
   tensor its ``target`` addresses, after checking that the tensor's hash is the patch's ``base_sha256``;
-- :func:`apply_recipe_weights` applies a recipe's ``weights`` section (venngram recipe schema 3): ``scale``, ``add`` and
-  ``replace`` on a tensor or on its units, and ``reject`` and ``project`` of a direction on its output side;
+- :func:`apply_treatment_weights` applies a treatment's ``weights`` section (venngram treatment schema 3): ``scale``,
+  ``add`` and ``replace`` on a tensor or on its units, and ``reject`` and ``project`` of a direction on its output side;
 - :func:`weight_edit_roles`, the roles to declare for each edit's operand: ``adapter:<name>`` for a trainable one
   (a LoRA is a trainable low-rank ``add`` on a weight), ``fitted`` for one computed in the run (checkpointed, never
   optimized), or ``artifact`` for one loaded from a published artifact (never checkpointed: it is reloaded from its
@@ -42,9 +42,9 @@ sites. For $y = W x + b$:
   from $W x + b$, at the output (a span of several vectors takes the projector $V V^{+}$ in place of $u u^{\top}$, and
   ``project`` keeps the span instead).
 
-:func:`weight_form` materializes a recipe's unit ops at ``mlp.out``'s input and its whole-activation ``reject`` and
+:func:`weight_form` materializes a treatment's unit ops at ``mlp.out``'s input and its whole-activation ``reject`` and
 ``project`` at ``mlp.out``'s output in these weight forms (:func:`bias_patch` builds the second),
-:func:`weight_form_site_widths` gives the site widths the recipe's activation form is built with, and
+:func:`weight_form_site_widths` gives the site widths the treatment's activation form is built with, and
 :func:`check_weight_equivalence` compares the two forms of an edit on a batch (the ``weight_equivalence_check`` analysis
 op runs that comparison through a model backend). A token-scoped op has no weight form, and a general low-rank
 or dense patch has no activation form at one site.
@@ -69,7 +69,7 @@ from torch.nn.utils import parametrize
 #: The roles an edit's operand may take (see the module docstring).
 EDIT_ROLES = ("artifact", "fitted", "adapter")
 
-#: The ops :func:`apply_recipe_weights` materializes: every op venngram allows on a parameter target.
+#: The ops :func:`apply_treatment_weights` materializes: every op venngram allows on a parameter target.
 WEIGHT_OPS = frozenset({"replace", "add", "scale", "project", "reject"})
 
 _NAME_RE = re.compile(r"[A-Za-z0-9_\-]+")
@@ -971,9 +971,9 @@ def attach_feature_adapter(
     return [_register(root, tensor, _UnitDelta(name, dim, coords, shape), True) for tensor, dim, coords, shape in plans]
 
 
-def _tensors_of(root: nn.Module, recipe: Any, op: Any, view: Any) -> list[str]:
-    sets = recipe.book.sets()
-    if op.target_kind(recipe.book) == "param":
+def _tensors_of(root: nn.Module, treatment: Any, op: Any, view: Any) -> list[str]:
+    sets = treatment.book.sets()
+    if op.target_kind(treatment.book) == "param":
         return resolve_weight_targets(root, f"@{op.target}", sets=sets, view=view)
     # A unit set names tensors through its leaf terms (its algebra composes units, not tensors): each term without its
     # units selects the tensors, and the op's unit doses say which units of each.
@@ -985,11 +985,13 @@ def _tensors_of(root: nn.Module, recipe: Any, op: Any, view: Any) -> list[str]:
     return out
 
 
-def _edit_for(root: nn.Module, recipe: Any, op: Any, target: str, structure: Any, name: str, role: str) -> WeightEdit:
+def _edit_for(
+    root: nn.Module, treatment: Any, op: Any, target: str, structure: Any, name: str, role: str
+) -> WeightEdit:
     w = _tensor(root, target)
-    kind = op.target_kind(recipe.book)
-    operand = recipe.operands.get(op.operand) if op.operand is not None else None
-    base_dir = recipe.base_dir or "."
+    kind = op.target_kind(treatment.book)
+    operand = treatment.operands.get(op.operand) if op.operand is not None else None
+    base_dir = treatment.base_dir or "."
     if op.op in ("reject", "project"):
         if operand is None:
             raise ValueError(f"`{op.op}` on `{target}` needs a basis operand")
@@ -1024,35 +1026,35 @@ def _edit_for(root: nn.Module, recipe: Any, op: Any, target: str, structure: Any
         return _Units(name, role, op.op, None, (), (op.value.dose,))
     dim = _unit_dim(structure, target, w.ndim)
     layer = structure.locate(target).layer
-    doses = {unit: dose for (lyr, unit), dose in op.unit_doses(recipe.book).items() if lyr == layer or lyr is None}
+    doses = {unit: dose for (lyr, unit), dose in op.unit_doses(treatment.book).items() if lyr == layer or lyr is None}
     for unit in doses:
         if not 0 <= unit < w.shape[dim]:
             raise ValueError(f"unit {unit} is outside `{target}`'s {w.shape[dim]} units")
     return _Units(name, role, op.op, dim, tuple(doses), tuple(doses.values()))
 
 
-def apply_recipe_weights(
+def apply_treatment_weights(
     root: nn.Module,
-    recipe: Any,
+    treatment: Any,
     *,
     role: str = "artifact",
     name: str | None = None,
     reversible: bool = True,
     view: Any | None = None,
 ) -> list[WeightEditHandle]:
-    """Apply a recipe's ``weights`` section (venngram recipe schema 3) to ``root``'s tensors, in order.
+    """Apply a treatment's ``weights`` section (venngram treatment schema 3) to ``root``'s tensors, in order.
 
-    A recipe applies its weights before any stage, so apply them before translating its stages
-    (:func:`~interpretune.analysis.venngram.apply.recipe_interventions`, which refuses a recipe whose weights were not
-    applied). venngram has already refused, when the recipe was read, a weights op whose token scope is not ``all`` or
-    whose op cannot act on a parameter.
+    A treatment applies its weights before any stage, so apply them before translating its stages
+    (:func:`~interpretune.analysis.venngram.apply.treatment_interventions`, which refuses a treatment whose weights were
+    not applied). venngram has already refused, when the treatment was read, a weights op whose token scope is not
+    ``all`` or whose op cannot act on a parameter.
 
     Args:
         root: The module the targets resolve under.
-        recipe: A ``venngram.treatment.Treatment`` (or a document
-            :func:`~interpretune.analysis.venngram.load_recipe` reads).
+        treatment: A ``venngram.treatment.Treatment`` (or a document
+            :func:`~interpretune.analysis.venngram.load_treatment` reads).
         role: Every edit's operand role (see :func:`apply_weight_patch`).
-        name: The edits' name stem (``<name>-<op index>``); the recipe's name by default.
+        name: The edits' name stem (``<name>-<op index>``); the treatment's name by default.
         reversible: Parametrize the tensors (the default), or write the edited values into them.
         view: The view addresses resolve through; ``root``'s attached view, else its default view.
 
@@ -1064,17 +1066,17 @@ def apply_recipe_weights(
             (its view's structure records no layout), an operand does not fit its tensor, or a patch was made for
             another base. Edits applied before the failing one are taken back.
     """
-    if not hasattr(recipe, "weights"):
-        from interpretune.analysis.venngram import load_recipe
+    if not hasattr(treatment, "weights"):
+        from interpretune.analysis.venngram import load_treatment
 
-        recipe = load_recipe(recipe, module=root).recipe
-    stem = re.sub(r"[^A-Za-z0-9_\-]", "_", name or recipe.name)
+        treatment = load_treatment(treatment, module=root).treatment
+    stem = re.sub(r"[^A-Za-z0-9_\-]", "_", name or treatment.name)
     bound = _view(root, view)
     structure = bound.structure()
     _warn_if_viewed(root, role)
     handles: list[WeightEditHandle] = []
     try:
-        for i, op in enumerate(recipe.weights):
+        for i, op in enumerate(treatment.weights):
             if op.op not in WEIGHT_OPS:
                 raise ValueError(
                     f"weights op {i} (`{op.op}`) is not one interpretune materializes ({sorted(WEIGHT_OPS)})"
@@ -1085,8 +1087,8 @@ def apply_recipe_weights(
                 )
             edit_name = f"{stem}-{i}"
             _check_role(edit_name, role)
-            for target in _tensors_of(root, recipe, op, bound):
-                edit = _edit_for(root, recipe, op, target, structure, edit_name, role)
+            for target in _tensors_of(root, treatment, op, bound):
+                edit = _edit_for(root, treatment, op, target, structure, edit_name, role)
                 handles.append(_register(root, target, edit, reversible))
     except Exception:
         for handle in reversed(handles):
@@ -1121,12 +1123,12 @@ WEIGHT_FORM_SITE = "mlp.out.hook_in"
 WEIGHT_FORM_OUT_SITE = "mlp.out.hook_out"
 
 
-def _as_recipe(recipe: Any, module: Any) -> Any:
-    if hasattr(recipe, "stages"):
-        return recipe
-    from interpretune.analysis.venngram import load_recipe
+def _as_treatment(treatment: Any, module: Any) -> Any:
+    if hasattr(treatment, "stages"):
+        return treatment
+    from interpretune.analysis.venngram import load_treatment
 
-    return load_recipe(recipe, module=module).recipe
+    return load_treatment(treatment, module=module).treatment
 
 
 @dataclass
@@ -1139,7 +1141,7 @@ class _LayerForm:
     spans: list[tuple[str, torch.Tensor, float]]
 
 
-def _out_stage_spans(recipe: Any, i: int, stage: Any) -> tuple[int, list[tuple[str, torch.Tensor, float]]]:
+def _out_stage_spans(treatment: Any, i: int, stage: Any) -> tuple[int, list[tuple[str, torch.Tensor, float]]]:
     """A stage at ``mlp.out``'s output as its layer and its spans (op, basis, fraction); anything else there with
     no exact weight form is refused (see :func:`weight_form`)."""
     from interpretune.analysis.venngram.apply import split_site
@@ -1157,22 +1159,22 @@ def _out_stage_spans(recipe: Any, i: int, stage: Any) -> tuple[int, list[tuple[s
                 f"stage {i} op {j} (`{op.op}`) has no exact weight form: only a whole-activation `reject` or "
                 f"`project` with a basis operand does at `{WEIGHT_FORM_OUT_SITE}`"
             )
-        values, shape = recipe.operands[op.operand].load(recipe.base_dir or ".")
+        values, shape = treatment.operands[op.operand].load(treatment.base_dir or ".")
         basis = torch.tensor(values, dtype=torch.float32).reshape(shape)
         spans.append((op.op, basis, float(op.params.get("fraction", 1.0))))
     return layer, spans
 
 
-def _weight_form_by_layer(recipe: Any) -> dict[int, _LayerForm]:
-    """A recipe's ops with an exact weight form, by layer: unit ops at ``mlp.out``'s input composed into the affine
-    map they apply, and whole-activation spans at its output; anything else is refused (see
+def _weight_form_by_layer(treatment: Any) -> dict[int, _LayerForm]:
+    """A treatment's ops with an exact weight form, by layer: unit ops at ``mlp.out``'s input composed into the
+    affine map they apply, and whole-activation spans at its output; anything else is refused (see
     :func:`weight_form`)."""
     # The ops on mlp.out's input compose, in order, into one affine map per layer, x -> s * x + a (a later scale also
     # scales an earlier add), and W (s * x + a) + b = (W diag(s)) x + (W a + b): a scale of W's units and a bias patch
     # taken from the unedited W. A span op at the output acts on that result, y -> y - f P y (reject) or y -> f P y
     # (project), so it applies to the edited weight and bias alike: (I - f P) (W diag(s)) x + (I - f P) (W a + b).
     forms: dict[int, _LayerForm] = {}
-    for i, stage in enumerate(recipe.stages):
+    for i, stage in enumerate(treatment.stages):
         at_out = stage.site == WEIGHT_FORM_OUT_SITE or stage.site.endswith(f".{WEIGHT_FORM_OUT_SITE}")
         if stage.tokens.kind != "all" or not (stage.site == WEIGHT_FORM_SITE or at_out):
             raise ValueError(
@@ -1180,16 +1182,16 @@ def _weight_form_by_layer(recipe: Any) -> dict[int, _LayerForm]:
                 f"`{WEIGHT_FORM_SITE}` and spans at `{WEIGHT_FORM_OUT_SITE}` at token scope `all` do"
             )
         if at_out:
-            layer, spans = _out_stage_spans(recipe, i, stage)
+            layer, spans = _out_stage_spans(treatment, i, stage)
             forms.setdefault(layer, _LayerForm({}, {}, [])).spans.extend(spans)
             continue
         for j, op in enumerate(stage.ops):
-            if op.op not in ("scale", "add") or op.target_kind(recipe.book) != "units" or op.operand is not None:
+            if op.op not in ("scale", "add") or op.target_kind(treatment.book) != "units" or op.operand is not None:
                 raise ValueError(
                     f"stage {i} op {j} (`{op.op}`) has no exact weight form: only a unit `scale` or `add` "
                     f"with a dose does at `{WEIGHT_FORM_SITE}`"
                 )
-            for (layer, unit), dose in op.unit_doses(recipe.book).items():
+            for (layer, unit), dose in op.unit_doses(treatment.book).items():
                 form = forms.setdefault(layer, _LayerForm({}, {}, []))
                 if op.op == "scale":
                     form.scale[unit] = form.scale.get(unit, 1.0) * dose
@@ -1200,36 +1202,36 @@ def _weight_form_by_layer(recipe: Any) -> dict[int, _LayerForm]:
     return forms
 
 
-def weight_form_site_widths(root: nn.Module, recipe: Any, *, view: Any | None = None) -> dict[str, int]:
-    """The width of each site a recipe's weight form acts at, as
-    :func:`~interpretune.analysis.venngram.recipe_interventions` takes it for the recipe's activation form: the
-    size of ``mlp.out``'s weight along its unit axis (for unit ops at its input) and along its output side (for
-    spans at its output), at the layers the recipe edits.
+def weight_form_site_widths(root: nn.Module, treatment: Any, *, view: Any | None = None) -> dict[str, int]:
+    """The width of each site a treatment's weight form acts at, as
+    :func:`~interpretune.analysis.venngram.treatment_interventions` takes it for the treatment's activation form:
+    the size of ``mlp.out``'s weight along its unit axis (for unit ops at its input) and along its output side (for
+    spans at its output), at the layers the treatment edits.
 
     The width is read from the checkpoint through the view, rather than from a model configuration, so the activation
     form is built against the same units the weight form edits.
 
     Args:
         root: The module the targets resolve under.
-        recipe: A ``venngram.treatment.Treatment`` (or a document
-            :func:`~interpretune.analysis.venngram.load_recipe` reads).
+        treatment: A ``venngram.treatment.Treatment`` (or a document
+            :func:`~interpretune.analysis.venngram.load_treatment` reads).
         view: The view addresses resolve through; ``root``'s attached view when its structure places units, else
             its default view (venngram's registry map for the model it carries).
 
     Returns:
-        ``{WEIGHT_FORM_SITE: width}`` when the recipe has unit ops at ``mlp.out``'s input, and
+        ``{WEIGHT_FORM_SITE: width}`` when the treatment has unit ops at ``mlp.out``'s input, and
         ``{WEIGHT_FORM_OUT_SITE: width}`` when it has spans at its output.
 
     Raises:
-        ValueError: For a recipe with no exact weight form (the reasons :func:`weight_form` gives), a view whose
-            structure gives ``mlp.out``'s weight no unit axis where the recipe edits its units, or layers whose
+        ValueError: For a treatment with no exact weight form (the reasons :func:`weight_form` gives), a view whose
+            structure gives ``mlp.out``'s weight no unit axis where the treatment edits its units, or layers whose
             ``mlp.out`` widths differ (an activation payload takes one width per site).
     """
-    recipe = _as_recipe(recipe, root)
+    treatment = _as_treatment(treatment, root)
     bound = _unit_view(root, view)
     structure = _structure(bound)
     widths: dict[str, dict[int, int]] = {}
-    for layer, form in sorted(_weight_form_by_layer(recipe).items()):
+    for layer, form in sorted(_weight_form_by_layer(treatment).items()):
         (weight,) = resolve_weight_targets(
             root, {"component": "mlp.out", "layers": [layer], "leaf": "weight"}, view=bound
         )
@@ -1241,41 +1243,43 @@ def weight_form_site_widths(root: nn.Module, recipe: Any, *, view: Any | None = 
             widths.setdefault(WEIGHT_FORM_OUT_SITE, {})[layer] = int(w.shape[dim])
     for site, by_layer in widths.items():
         if len(set(by_layer.values())) > 1:
-            raise ValueError(f"`{site}`'s width differs across the recipe's layers ({by_layer}), so no one site width")
+            raise ValueError(
+                f"`{site}`'s width differs across the treatment's layers ({by_layer}), so no one site width"
+            )
     if not widths:
         raise ValueError(
-            f"recipe {recipe.name!r} edits nothing at `{WEIGHT_FORM_SITE}` or `{WEIGHT_FORM_OUT_SITE}`, so it has no "
-            "site width"
+            f"treatment {treatment.name!r} edits nothing at `{WEIGHT_FORM_SITE}` or `{WEIGHT_FORM_OUT_SITE}`, so it "
+            "has no site width"
         )
     return {site: next(iter(by_layer.values())) for site, by_layer in widths.items()}
 
 
 def weight_form(
     root: nn.Module,
-    recipe: Any,
+    treatment: Any,
     *,
     role: str = "artifact",
     name: str | None = None,
     view: Any | None = None,
 ) -> list[WeightEditHandle]:
-    """Materialize a recipe's activation stages as the weight edits they equal, at token scope ``all``: a unit
+    """Materialize a treatment's activation stages as the weight edits they equal, at token scope ``all``: a unit
     ``scale`` at ``mlp.out``'s input as a scale of those units of its weight, a unit ``add`` as the bias patch.
 
     :math:`b + \\sum_j d_j W_{:,j}` (:func:`bias_patch`), and a whole-activation ``reject`` (``project``) of a span
     at its output as the same edit of the output side of its weight and of its bias, :math:`(I - f P) W` and
     :math:`(I - f P) b` (:math:`f P W` and :math:`f P b`) with :math:`P = V V^{+}`.
 
-    This is the weight form of a per-neuron recipe (neuronary's, for example) or of an output rejection, so it can be
+    This is the weight form of a per-neuron treatment (neuronary's, for example) or of an output rejection, so it can be
     exported or compared with the hooked form (:func:`check_weight_equivalence`).
 
     Args:
         root: The module the targets resolve under.
-        recipe: A ``venngram.treatment.Treatment`` (or a document
-            :func:`~interpretune.analysis.venngram.load_recipe` reads).
+        treatment: A ``venngram.treatment.Treatment`` (or a document
+            :func:`~interpretune.analysis.venngram.load_treatment` reads).
         role: Every edit's operand role (see :func:`apply_weight_patch`).
         name: The edits' name stem (``<name>-<layer>-scale``, ``<name>-<layer>-shift``, and
-            ``<name>-<layer>-<op><k>`` and ``<name>-<layer>-<op><k>-bias`` for the ``k``-th span); the recipe's name by
-            default.
+            ``<name>-<layer>-<op><k>`` and ``<name>-<layer>-<op><k>-bias`` for the ``k``-th span); the treatment's name
+            by default.
         view: The view addresses resolve through; ``root``'s attached view when its structure places units, else
             its default view (venngram's registry map for the model it carries).
 
@@ -1290,12 +1294,12 @@ def weight_form(
             layer, or an ``add`` at a layer whose ``mlp.out`` has no bias. Edits applied before the failing one are
             taken back.
     """
-    recipe = _as_recipe(recipe, root)
-    stem = re.sub(r"[^A-Za-z0-9_\-]", "_", name or recipe.name)
+    treatment = _as_treatment(treatment, root)
+    stem = re.sub(r"[^A-Za-z0-9_\-]", "_", name or treatment.name)
     bound = _unit_view(root, view)
     structure = _structure(bound)
     _check_role(f"{stem}-0", role)
-    forms = _weight_form_by_layer(recipe)
+    forms = _weight_form_by_layer(treatment)
     handles: list[WeightEditHandle] = []
     try:
         for layer, form in sorted(forms.items()):
@@ -1396,7 +1400,7 @@ __all__ = [
     "WEIGHT_OPS",
     "WeightEdit",
     "WeightEditHandle",
-    "apply_recipe_weights",
+    "apply_treatment_weights",
     "apply_weight_patch",
     "attach_feature_adapter",
     "attach_unit_adapter",

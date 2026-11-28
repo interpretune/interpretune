@@ -9,7 +9,7 @@ import torch
 import yaml
 from torch import nn
 
-from interpretune.analysis.venngram import LatentBinding, LatentCatalog, LatentFrame, export_book, load_recipe
+from interpretune.analysis.venngram import LatentBinding, LatentCatalog, LatentFrame, export_book, load_treatment
 from interpretune.tuning.interventions import OpIntervention, attach_configured_interventions, attach_intervention
 from interpretune.tuning.latents import LatentSite, attach_latent_model, detach_latent_model, latent_model_releases
 from interpretune.tuning.pins import book_pins, check_book_pins, loaded_pins, pinned_book
@@ -126,7 +126,7 @@ class TestWriting:
         kwargs = {"name": "exported", "revision": REVISION, "pins": book_pins(root)}
         document = export_book(add, model_id="gpt2", **kwargs)
         assert document["schema_version"] == 8 and document["requires"] == book_pins(root)
-        assert load_recipe(document, module=root).recipe.name == "exported"
+        assert load_treatment(document, module=root).treatment.name == "exported"
         with pytest.raises(Exception, match="base_model|base model"):
             export_book(add, model_id="another", **kwargs)
         assert "requires" not in export_book(add, name="exported", model_id="gpt2", revision=REVISION)
@@ -213,11 +213,11 @@ class TestWhereBooksAreRead:
 
             store.publish("local", str(tmp_path), tmp_path, documents=[("address_book", "book.yaml")])
         source = {"mapping": document, "path": path, "reference": f"local:{tmp_path}:book.yaml"}[form]
-        assert load_recipe(source, module=_root()).recipe.name == "t"
+        assert load_treatment(source, module=_root()).treatment.name == "t"
         with pytest.raises(PinMismatchError):
-            load_recipe(source, module=_root(release=BSF))
+            load_treatment(source, module=_root(release=BSF))
         with pytest.raises(ValueError, match="there is no module to check them against"):
-            load_recipe(source)
+            load_treatment(source)
 
 
 class TestSchedules:

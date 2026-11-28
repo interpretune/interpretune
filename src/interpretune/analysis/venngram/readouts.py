@@ -13,9 +13,9 @@ r"""Executing a readout a venngram treatment declares.
 
 A treatment whose stages act on gradients (``of: grad``) says which scalar they are gradients of with a ``readout``:
 a weighted sum of terms, each a registered reduction of the activations a book set addresses, at a token scope. A
-stage may state its own, replacing the treatment's. venngram declares and validates it; :func:`recipe_readout` turns
+stage may state its own, replacing the treatment's. venngram declares and validates it; :func:`treatment_readout` turns
 it into the :class:`~interpretune.analysis.backends.readouts.Readout` ``model_bwd_intervention`` (and a model backend's
-``bwd_w_intervention``) differentiates, beside the payload ``recipe_interventions(..., flow="grad")`` translates.
+``bwd_w_intervention``) differentiates, beside the payload ``treatment_interventions(..., flow="grad")`` translates.
 
 **What a term reads.** Its set addresses sites and, optionally, units there:
 
@@ -41,8 +41,8 @@ executor on venngram's conformance vectors (``venngram.readouts.check_readouts``
 
 **One scalar per backward pass.** Every stage acting on gradients must take them of the same readout. Stages declaring
 different ones are refused rather than applied under one of them, since a single backward pass differentiates a single
-scalar. A treatment written before readouts existed (recipe schema 3 or earlier) may declare none; the consumer's
-default then applies, and :func:`recipe_readout` returns ``None``.
+scalar. A treatment written before readouts existed (treatment schema 3 or earlier) may declare none; the consumer's
+default then applies, and :func:`treatment_readout` returns ``None``.
 
 .. warning:: This is an experimental API and may change in a future release.
 """
@@ -207,15 +207,15 @@ def _term_sites(
     return tuple((f"blocks.{layer}.{point}", layer, point) for layer, point in ordered)
 
 
-def _operand(recipe: Any, name: str | None, bases: frozenset[str] | None, where: str) -> torch.Tensor | None:
+def _operand(treatment: Any, name: str | None, bases: frozenset[str] | None, where: str) -> torch.Tensor | None:
     if name is None:
         return None
-    operand = recipe.operands[name]
+    operand = treatment.operands[name]
     if bases is not None and operand.basis not in bases:
         raise MisconfigurationException(
             f"{where}: operand `{name}` is written in basis `{operand.basis}`, which is not one of {sorted(bases)}"
         )
-    values, shape = operand.load(recipe.base_dir or ".")
+    values, shape = operand.load(treatment.base_dir or ".")
     tensor = torch.tensor(values, dtype=torch.float32).reshape(shape)
     if tensor.ndim != 1:
         raise MisconfigurationException(f"{where}: operand `{name}` must be a vector, got shape {tuple(shape)}")
@@ -250,7 +250,7 @@ def _at_tokens(values: torch.Tensor, tokens: Any, where: str) -> torch.Tensor:
     return values[:, positions, :]
 
 
-def _term_readout(recipe: Any, term: Any, sets: Mapping[str, Any], n_layers: int, bases: Any, where: str) -> _Term:
+def _term_readout(treatment: Any, term: Any, sets: Mapping[str, Any], n_layers: int, bases: Any, where: str) -> _Term:
     if term.reduce not in READOUT_EXECUTORS:
         raise MisconfigurationException(
             f"{where}: reduction `{term.reduce}` has no executor here (executed: {sorted(READOUT_EXECUTORS)}); "
@@ -261,7 +261,7 @@ def _term_readout(recipe: Any, term: Any, sets: Mapping[str, Any], n_layers: int
     return _Term(
         reduce=term.reduce,
         weight=float(term.weight),
-        operand=_operand(recipe, term.operand, bases, where),
+        operand=_operand(treatment, term.operand, bases, where),
         params=dict(term.params),
         tokens=term.tokens,
         expr=expr,
@@ -309,29 +309,29 @@ def _readout_fn(terms: tuple[_Term, ...], sets: Mapping[str, Any], n_layers: int
     return fn
 
 
-def _gradient_stages(recipe: Any) -> list[int]:
+def _gradient_stages(treatment: Any) -> list[int]:
     return [
         i
-        for i, stage in enumerate(recipe.stages)
-        if any(op.target is not None and op.target_of(recipe.book) == "grad" for op in stage.ops)
+        for i, stage in enumerate(treatment.stages)
+        if any(op.target is not None and op.target_of(treatment.book) == "grad" for op in stage.ops)
     ]
 
 
-def recipe_readout(recipe: Any, *, n_layers: int, bases: frozenset[str] | None = None) -> Readout | None:
-    """The :class:`~interpretune.analysis.backends.readouts.Readout` a recipe's gradient stages take their
+def treatment_readout(treatment: Any, *, n_layers: int, bases: frozenset[str] | None = None) -> Readout | None:
+    """The :class:`~interpretune.analysis.backends.readouts.Readout` a treatment's gradient stages take their
     gradients of.
 
     Pass it as ``model_bwd_intervention``'s ``readout`` (or a backend's ``bwd_w_intervention``) beside the payload
-    ``recipe_interventions(recipe, ..., flow="grad")`` translates.
+    ``treatment_interventions(treatment, ..., flow="grad")`` translates.
 
     Args:
-        recipe: A ``venngram.treatment.Treatment`` with at least one stage acting on ``of: grad`` targets.
+        treatment: A ``venngram.treatment.Treatment`` with at least one stage acting on ``of: grad`` targets.
         n_layers: The model's block count, which layer slices and negative layers count from.
         bases: The bases a ``project`` term's operand may be written in, or ``None`` for any. The operand is applied
             to the addressed units in their order, so it must be written in those coordinates.
 
     Returns:
-        The readout, or ``None`` when no gradient stage declares one (a recipe written before readouts existed), so
+        The readout, or ``None`` when no gradient stage declares one (a treatment written before readouts existed), so
         the consumer's default readout applies.
 
     Raises:
@@ -339,30 +339,32 @@ def recipe_readout(recipe: Any, *, n_layers: int, bases: frozenset[str] | None =
             term names a reduction with no executor, an unsupported token scope, a set mixing the logits with block
             sites, a point outside the block stack other than the logits, or an operand outside ``bases``.
     """
-    stages = _gradient_stages(recipe)
+    stages = _gradient_stages(treatment)
     if not stages:
         raise MisconfigurationException(
-            f"recipe {recipe.name!r} has no stage acting on a gradient (`of: grad`), so no gradient is taken of a "
-            "readout"
+            f"treatment {treatment.name!r} has no stage acting on a gradient (`of: grad`), so no gradient is taken "
+            "of a readout"
         )
-    declared = {i: recipe.stages[i].readout or recipe.readout for i in stages}
+    declared = {i: treatment.stages[i].readout or treatment.readout for i in stages}
     distinct = []
     for readout in declared.values():
         if readout not in distinct:
             distinct.append(readout)
     if len(distinct) > 1:
         raise MisconfigurationException(
-            f"recipe {recipe.name!r}: its gradient stages take their gradients of different readouts (stages "
+            f"treatment {treatment.name!r}: its gradient stages take their gradients of different readouts (stages "
             f"{sorted(declared)}), and one backward pass differentiates one scalar; translate and apply the stages "
             "sharing a readout separately"
         )
     (readout,) = distinct
     if readout is None:
         return None
-    sets = recipe.book.sets()
-    origin = "readout" if all(recipe.stages[i].readout is None for i in stages) else f"stage {stages[0]} readout"
+    sets = treatment.book.sets()
+    origin = "readout" if all(treatment.stages[i].readout is None for i in stages) else f"stage {stages[0]} readout"
     terms = tuple(
-        _term_readout(recipe, term, sets, n_layers, bases, f"recipe {recipe.name!r} {origin} term {k} (`{term.set}`)")
+        _term_readout(
+            treatment, term, sets, n_layers, bases, f"treatment {treatment.name!r} {origin} term {k} (`{term.set}`)"
+        )
         for k, term in enumerate(readout.terms)
     )
     sites = tuple(dict.fromkeys(key for term in terms for key, _, _ in term.sites if key is not None))
@@ -375,6 +377,6 @@ __all__ = [
     "ReadoutExecutor",
     "evaluate_readout_case",
     "executed_readouts",
-    "recipe_readout",
+    "treatment_readout",
     "register_readout_executor",
 ]

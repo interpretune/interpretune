@@ -68,7 +68,7 @@ COMPONENTS: tuple[str, ...] = ("model_backend", "analysis_backend")
 #: Intervention targets on activations, as venngram names them (``venngram.ops.ACTIVATION_TARGETS``): a whole
 #: activation, a set of its units, or a latent model's features. Parameter targets (``param``, ``param_units``) are
 #: materialized on the tensor rather than reached by a backend (:mod:`interpretune.tuning.weights`), so a support record
-#: declares them where the caller applies a recipe's weights (``venngram_support(..., weights=True)``).
+#: declares them where the caller applies a treatment's weights (``venngram_support(..., weights=True)``).
 INTERVENTION_TARGETS: tuple[str, ...] = ("activation", "units", "features")
 
 #: Value sources, as venngram names them (``venngram.ops.VALUE_SOURCES``).
@@ -169,7 +169,7 @@ class InterventionSupport:
     ``ops`` are the ops it executes, by venngram name (``every_registered_op`` instead declares every op with an
     executor in :mod:`~interpretune.analysis.backends.ops`, including ops registered after the record was built),
     ``targets`` what they may act on (``activation``, ``units``, ``features``, each with its detail record or ``None``),
-    ``position_scopes`` which positions a payload may edit, ``values`` the value sources a recipe may draw from,
+    ``position_scopes`` which positions a payload may edit, ``values`` the value sources a treatment may draw from,
     ``bases`` the operand bases it honours (``None``: any) and ``of`` whether ops act on the forward value, the
     gradient, or both. :func:`~interpretune.analysis.venngram.venngram_support` derives venngram's record from this one
     directly.

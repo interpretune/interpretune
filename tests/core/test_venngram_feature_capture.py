@@ -1,5 +1,5 @@
-"""A recipe's feature ``add`` and ``scale`` on the analysis-backend surface, computed from a clean capture, through
-a real circuit-tracer replacement model (#965)."""
+"""A treatment's feature ``add`` and ``scale`` on the analysis-backend surface, computed from a clean capture,
+through a real circuit-tracer replacement model (#965)."""
 
 from __future__ import annotations
 
@@ -15,9 +15,9 @@ from interpretune.testing.venngram_books import treatment_book
 from interpretune.adapters.circuit_tracer.backends import CircuitTracerAnalysisBackend  # noqa: E402
 from interpretune.analysis.backends.interventions import apply_intervention  # noqa: E402
 from interpretune.analysis.venngram import (  # noqa: E402
-    load_recipe,
-    recipe_feature_interventions,
-    recipe_interventions,
+    load_treatment,
+    treatment_feature_interventions,
+    treatment_interventions,
     require_supported,
     venngram_feature_support,
 )
@@ -33,8 +33,8 @@ def toy():
         yield model
 
 
-def _recipe(op: str, dose: float, feature: int, tokens):
-    return load_recipe(
+def _treatment(op: str, dose: float, feature: int, tokens):
+    return load_treatment(
         treatment_book(
             {
                 "name": "relative-feature-treatment",
@@ -55,7 +55,7 @@ def _recipe(op: str, dose: float, feature: int, tokens):
                 ],
             }
         )
-    ).recipe
+    ).treatment
 
 
 def _active_feature(clean: torch.Tensor) -> tuple[int, int]:
@@ -68,11 +68,11 @@ def _intervened_logits(toy, op: str, dose: float) -> tuple[torch.Tensor, torch.T
     backend = CircuitTracerAnalysisBackend()
     clean = backend.capture_feature_activations(types.SimpleNamespace(replacement_model=toy), TOY_PROMPT)
     position, feature = _active_feature(clean)
-    recipe = _recipe(op, dose, feature, {"positions": [position]})
+    treatment = _treatment(op, dose, feature, {"positions": [position]})
     record = backend.intervention_support
-    require_supported(recipe, venngram_feature_support(record), analysis_backend=True)
-    (intervention,) = recipe_feature_interventions(
-        recipe, support=record.target_detail("features"), clean_activations=clean
+    require_supported(treatment, venngram_feature_support(record), analysis_backend=True)
+    (intervention,) = treatment_feature_interventions(
+        treatment, support=record.target_detail("features"), clean_activations=clean
     )
     clean_logits, _ = toy.get_activations(TOY_PROMPT)
     logits, _ = toy.feature_intervention(TOY_PROMPT, [intervention])
@@ -98,8 +98,8 @@ def test_a_misaligned_capture_breaks_the_identity(toy):
     position, feature = _active_feature(clean)
     shifted = torch.roll(clean, shifts=1, dims=1)
     assert float(shifted[LAYER, position, feature]) != pytest.approx(float(clean[LAYER, position, feature]))
-    (intervention,) = recipe_feature_interventions(
-        _recipe("add", 0.0, feature, {"positions": [position]}),
+    (intervention,) = treatment_feature_interventions(
+        _treatment("add", 0.0, feature, {"positions": [position]}),
         support=backend.intervention_support.target_detail("features"),
         clean_activations=shifted,
     )
@@ -125,13 +125,13 @@ def test_both_surfaces_give_one_value_for_the_same_op(toy, op, dose):
     clean = backend.capture_feature_activations(types.SimpleNamespace(replacement_model=toy), TOY_PROMPT)
     position, feature = _active_feature(clean)
     width = clean.shape[-1]
-    ((_, _, _, value),) = recipe_feature_interventions(
-        _recipe(op, dose, feature, {"positions": [position]}),
+    ((_, _, _, value),) = treatment_feature_interventions(
+        _treatment(op, dose, feature, {"positions": [position]}),
         support=backend.intervention_support.target_detail("features"),
         clean_activations=clean,
     )
-    (spec,) = recipe_interventions(
-        _recipe(op, dose, feature, "all"), site_widths={"hook_resid_post.hook_sae_acts_post": width}
+    (spec,) = treatment_interventions(
+        _treatment(op, dose, feature, "all"), site_widths={"hook_resid_post.hook_sae_acts_post": width}
     )[f"blocks.{LAYER}.hook_resid_post.hook_sae_acts_post"]
     applied = apply_intervention(clean[LAYER].unsqueeze(0), spec, last_pos=clean.shape[1] - 1)
     assert float(applied[0, position, feature]) == pytest.approx(value)

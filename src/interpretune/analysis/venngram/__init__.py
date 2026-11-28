@@ -3,8 +3,8 @@ venngram Integration
 ^^^^^^^^^^^^^^^^^^^^
 
 Interpretune's side of venngram's consumer-owned integration (interpretune#887): what this package honours of a
-venngram recipe, declared as a ``venngram.ops.Support`` record derived from a backend's own support records, and
-the refuse-by-name check a recipe runs against it before anything is applied. Applying a recipe translates its
+venngram treatment, declared as a ``venngram.ops.Support`` record derived from a backend's own support records, and
+the refuse-by-name check a treatment runs against it before anything is applied. Applying a treatment translates its
 treatments into intervention specs (for activation values, or for gradients under ``of: grad``), or a feature treatment
 into circuit-tracer's feature tuples, and a gradient treatment's declared readout into the scalar a backward pass
 differentiates; a site address resolves to the hook names it selects; and exporting writes intervention specs back
@@ -23,8 +23,8 @@ venngram is imported on first use, so importing interpretune does not import it.
 from interpretune.analysis.venngram.apply import (
     GraphSubsetOverlap,
     graph_subset_overlap,
-    recipe_feature_interventions,
-    recipe_interventions,
+    treatment_feature_interventions,
+    treatment_interventions,
     unit_interventions,
 )
 from interpretune.analysis.venngram.charts import (
@@ -35,7 +35,7 @@ from interpretune.analysis.venngram.charts import (
     register_chart_kind,
 )
 from interpretune.analysis.venngram.export import export_book
-from interpretune.analysis.venngram.fetch import FetchedRecipe, load_recipe
+from interpretune.analysis.venngram.fetch import FetchedTreatment, load_treatment
 from interpretune.analysis.venngram.graphs import export_graph_subset
 from interpretune.analysis.venngram.latent_edits import LATENT_EDIT_OPS, LatentEdit, block_edit_spec, latent_edit_spec
 from interpretune.analysis.venngram.latents import (
@@ -49,13 +49,13 @@ from interpretune.analysis.venngram.latents import (
 from interpretune.analysis.venngram.readouts import (
     evaluate_readout_case,
     executed_readouts,
-    recipe_readout,
+    treatment_readout,
     register_readout_executor,
 )
 from interpretune.analysis.venngram.sites import SiteSelection, UnitSiteSelection, resolve_sites, resolve_unit_sites
 from interpretune.analysis.venngram.spaces import LinearSpace
 from interpretune.analysis.venngram.support import (
-    check_recipe,
+    check_treatment,
     require_supported,
     support_mapping,
     venngram_feature_subsets,
@@ -68,7 +68,7 @@ from interpretune.analysis.venngram.values import normalized_unit_doses
 __all__ = [
     "LATENT_EDIT_OPS",
     "ChartKind",
-    "FetchedRecipe",
+    "FetchedTreatment",
     "GraphSubsetOverlap",
     "LatentBinding",
     "LatentCatalog",
@@ -84,18 +84,18 @@ __all__ = [
     "chart_kind",
     "charts_from_book",
     "block_edit_spec",
-    "check_recipe",
+    "check_treatment",
     "evaluate_readout_case",
     "executed_readouts",
     "export_book",
     "export_graph_subset",
     "graph_subset_overlap",
     "latent_edit_spec",
-    "load_recipe",
+    "load_treatment",
     "normalized_unit_doses",
-    "recipe_feature_interventions",
-    "recipe_interventions",
-    "recipe_readout",
+    "treatment_feature_interventions",
+    "treatment_interventions",
+    "treatment_readout",
     "register_chart_kind",
     "register_readout_executor",
     "require_supported",
