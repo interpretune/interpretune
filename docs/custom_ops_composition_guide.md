@@ -334,7 +334,7 @@ runs, and so the contract its implementation satisfies:
 | must be | schema-declared | shape-preserving, out of place, differentiable |
 | declared by | input and output schemas, traits | an `op_spec` block: venngram's `OpSpec` fields |
 
-A tensor op's name is a venngram op name: venngram validates and composes it in recipes, and interpretune applies it
+A tensor op's name is a venngram op name: venngram validates and composes it in treatments, and interpretune applies it
 through the executor registered under that name (`interpretune.analysis.backends.ops`). Its implementation takes
 `(region, operand, spec)` and returns the edited region: `region` is what the spec's position scope selected,
 flattened so its leading axis indexes independent rows, `operand` is the spec's tensor on the region's device and

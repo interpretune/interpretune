@@ -2,8 +2,8 @@ r"""
 Exporting Interventions as a venngram Book
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-The inverse of :func:`~interpretune.analysis.venngram.apply.recipe_interventions`: an intervention payload written as a
-venngram address book carrying it as one treatment, so a steering configuration leaves interpretune as a document that
+The inverse of :func:`~interpretune.analysis.venngram.apply.treatment_interventions`: an intervention payload written as
+a venngram address book carrying it as one treatment, so a steering configuration leaves interpretune as a document that
 venngram's conformance checker and other consumers read without interpretune installed.
 
 Each hook is a set of the book (its point and layer) and each spec one op, in payload order. Consecutive ops at one
@@ -16,7 +16,7 @@ site under one token scope share a stage, so the exported treatment applies in t
   the clamp bounds as ``min`` and ``max``.
 
 A vector ``add`` is an operand unless its site is one of ``unit_sites``, whose coordinates are units: there it is a
-unit set with a ``doses`` table, the form a recipe's unit doses take. A mode that ignores ``scale_factor`` or
+unit set with a ``doses`` table, the form a treatment's unit doses take. A mode that ignores ``scale_factor`` or
 ``use_intervention_tensor_as_basis`` has neither written.
 
 **Refused**, since a treatment that means something else is worse than none:
@@ -28,7 +28,7 @@ unit set with a ``doses`` table, the form a recipe's unit doses take. A mode tha
 - an operand with no ``basis`` given, since two bases are not interchangeable and venngram assumes none;
 - an operand too large to write inline with no ``sidecar_dir`` to write it to;
 - anything :func:`~interpretune.analysis.venngram.apply.op_refusal` would refuse on the way back in, so every exported
-  treatment applies again through :func:`~interpretune.analysis.venngram.apply.recipe_interventions`.
+  treatment applies again through :func:`~interpretune.analysis.venngram.apply.treatment_interventions`.
 
 .. warning:: This is an experimental API and may change in a future release.
 """
@@ -120,7 +120,7 @@ class _BookWriter:
             raise MisconfigurationException(f"{where}: invalid unit_indices {indices!r}")
         if spec.op not in {"add", "scale", "replace"}:
             raise MisconfigurationException(
-                f"{where}: selected-unit {spec.op!r} has no recipe writer; venngram's clamp target is activation"
+                f"{where}: selected-unit {spec.op!r} has no treatment writer; venngram's clamp target is activation"
             )
         try:
             values = torch.broadcast_to(tensor, (len(indices),))
@@ -303,9 +303,9 @@ def export_book(
         "treatments": {name: body},
     }
     book = book_mod.AddressBook.from_mapping(document, source=f"exported book `{name}`", base_dir=sidecar_dir)
-    recipe = book.treatments[name]
-    for i, stage in enumerate(recipe.stages):
+    treatment = book.treatments[name]
+    for i, stage in enumerate(treatment.stages):
         for j, op in enumerate(stage.ops):
-            if (refusal := op_refusal(recipe, stage, op)) is not None:
+            if (refusal := op_refusal(treatment, stage, op)) is not None:
                 raise MisconfigurationException(f"stage {i} ({stage.site}) op {j} (`{op.op}`): {refusal}")
     return document

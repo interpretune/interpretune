@@ -57,11 +57,11 @@ def test_the_book_pins_the_checkpoint_and_round_trips_the_settings():
 
 def test_the_book_loads_and_steers_by_dose_times_the_statistic():
     pytest.importorskip("venngram")
-    from interpretune.analysis.venngram import load_recipe, recipe_interventions
+    from interpretune.analysis.venngram import load_treatment, treatment_interventions
 
-    recipe = load_recipe(settings_book(SETTINGS, model_id="gpt2", revision=REV)).recipe
+    treatment = load_treatment(settings_book(SETTINGS, model_id="gpt2", revision=REV)).treatment
     stats = {(7, 2147): 10.0, (9, 484): 20.0, (9, 2684): 30.0}
-    payload = recipe_interventions(recipe, site_widths={"mlp.out.hook_in": 3072}, statistics={"dose_unit": stats})
+    payload = treatment_interventions(treatment, site_widths={"mlp.out.hook_in": 3072}, statistics={"dose_unit": stats})
     assert set(payload) == {"blocks.7.mlp.out.hook_in", "blocks.9.mlp.out.hook_in"}
     (l9,) = payload["blocks.9.mlp.out.hook_in"]
     assert l9.op == "add"

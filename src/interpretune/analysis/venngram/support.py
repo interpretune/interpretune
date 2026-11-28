@@ -2,8 +2,8 @@ r"""
 The venngram Support Declaration
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-A venngram consumer declares what it honours as a ``venngram.ops.Support`` record and checks a recipe against it
-with ``venngram.ops.check_support`` before running anything, so a recipe asking for more is refused by name ahead
+A venngram consumer declares what it honours as a ``venngram.ops.Support`` record and checks a treatment against it
+with ``venngram.ops.check_support`` before running anything, so a treatment asking for more is refused by name ahead
 of time rather than narrowed silently at run time. Interpretune's declaration is DERIVED from the records a
 backend already publishes, never restated by hand:
 
@@ -14,9 +14,9 @@ backend already publishes, never restated by hand:
   ``all_positions`` its ``all`` and ``positions`` its ``positions``. The remaining scopes (``prompt``,
   ``generated``, ``slice``) have no interpretune spelling yet and are not declared.
 - **sites** from :class:`~interpretune.analysis.backends.capabilities.CaptureSupport`'s capturable points, which
-  are layer-free base spellings like a recipe's sites, each also declared in its layered form
+  are layer-free base spellings like a treatment's sites, each also declared in its layered form
   (``blocks.*.<point>``), which a whole-activation op's stage names. A site the backend cannot capture on this
-  model is a site a treatment cannot be verified at, so it is not declared reachable. Recipes name
+  model is a site a treatment cannot be verified at, so it is not declared reachable. Treatments name
   ``mlp.out.hook_in`` for the MLP hidden activation; the vocabulary's semantic spelling for that tensor is
   ``hook_mlp_hidden_in`` (the down projection's input), and both spellings parse to the one point.
 - **targets and values** from the record's targets and value sources, through the transforms the apply path
@@ -29,8 +29,8 @@ backend already publishes, never restated by hand:
   residual-stream directions. A caller whose operands come from elsewhere names their bases explicitly.
 - **of**: what targets may address, ``value`` or ``grad``, from the record. Both model backends declare ``grad`` beside
   ``value``, since each applies its ops to gradients through ``bwd_w_intervention``; a provider declaring ``value``
-  alone has a recipe acting on a gradient refused here. Declaring both flows does not let one translation apply both:
-  :func:`check_recipe` checks the ops for the one flow its caller applies, as the apply path does
+  alone has a treatment acting on a gradient refused here. Declaring both flows does not let one translation apply both:
+  :func:`check_treatment` checks the ops for the one flow its caller applies, as the apply path does
   (:func:`~interpretune.analysis.venngram.apply.op_refusal`).
 - **readouts**: the reductions a gradient stage's readout may use, those
   :mod:`~interpretune.analysis.venngram.readouts` executes, declared where the record declares ``grad``, since only a
@@ -117,14 +117,14 @@ def venngram_support(
         capture: The backend's capture declaration for the model at hand; its capturable points bound the
             reachable sites. Without one, no site bound is declared (any site passes this check, and site
             resolution is left to the apply path).
-        ops: The recipe ops to declare, intersected with the record's ops. Narrowing this declares less than the apply
-            path implements; it must only name ops the apply path implements.
+        ops: The treatment ops to declare, intersected with the record's ops. Narrowing this declares less than the
+            apply path implements; it must only name ops the apply path implements.
         bases: The operand bases to honour when the record names none (see the module docstring), or ``None`` for
             any.
         latent_models: Whether a latent model is attached, so feature targets have a sub-hook to act at.
-        statistics: The statistics the caller will supply to ``recipe_interventions``; any declares ``statistic``.
-        weights: Whether the caller materializes a recipe's ``weights`` section
-            (:func:`~interpretune.tuning.weights.apply_recipe_weights`), so the parameter targets (``param``,
+        statistics: The statistics the caller will supply to ``treatment_interventions``; any declares ``statistic``.
+        weights: Whether the caller materializes a treatment's ``weights`` section
+            (:func:`~interpretune.tuning.weights.apply_treatment_weights`), so the parameter targets (``param``,
             ``param_units``) are declared. Their ops are the declared ops interpretune materializes on a tensor
             (:data:`~interpretune.tuning.weights.WEIGHT_OPS`).
         name: The consumer name the record carries.
@@ -164,8 +164,8 @@ def venngram_feature_support(
     Args:
         intervention: That provider's record (``ModuleCapabilities.intervention_for("features",
             provider="analysis_backend")``); its ``features`` target carries the detail.
-            ``recipe_feature_interventions`` passes computed values, so a detail not honouring ``constant`` declares no
-            value source at all, and one declaring no clean capture declares ``replace`` alone.
+            ``treatment_feature_interventions`` passes computed values, so a detail not honouring ``constant`` declares
+            no value source at all, and one declaring no clean capture declares ``replace`` alone.
         statistics: The statistics the caller will supply; any declares ``statistic``.
         name: The consumer name the record carries.
 
@@ -195,7 +195,7 @@ def venngram_feature_support(
 
 def venngram_feature_subsets(intervention: InterventionSupport) -> Any:
     """Derive a ``venngram.support.SubsetSupport`` for the analysis-backend path: the treatments over graph subsets
-    that :func:`~interpretune.analysis.venngram.apply.recipe_feature_interventions` applies.
+    that :func:`~interpretune.analysis.venngram.apply.treatment_feature_interventions` applies.
 
     Its ops are those of :func:`venngram_feature_support` a graph target admits, so a backend that does not honour
     ``constant`` applies none, and ``add`` needs the clean capture. Every anchor kind is resolved, by venngram's
@@ -228,7 +228,7 @@ def _feature_subsets(features: Any) -> Any:
 
 def venngram_subsets(intervention: InterventionSupport, *, latent_models: bool = False) -> Any:
     """Derive a ``venngram.support.SubsetSupport`` for the model-backend surface: the treatments over graph subsets
-    that :func:`~interpretune.analysis.venngram.apply.recipe_interventions` writes at an attached latent model's
+    that :func:`~interpretune.analysis.venngram.apply.treatment_interventions` writes at an attached latent model's
     sub-hook.
 
     A graph node is a feature at one position, so the surface needs the ``features`` target (a latent model attached,
@@ -265,7 +265,7 @@ def _latent_subsets(support: Any) -> Any:
 def support_mapping(support: Any) -> dict[str, Any]:
     """A derived ``venngram.ops.Support`` as its publishable ``support_record`` document.
 
-    The document is what a recipe is checked against without this consumer installed (venngram's conformance command
+    The document is what a treatment is checked against without this consumer installed (venngram's conformance command
     takes it directly). It is venngram's own schema 2 form, with the one contract interpretune offers as its
     ``steering`` section: the same fields as the in-process record, sorted, with an unbounded site set omitted rather
     than spelled as an empty list. A section it omits (``tuning`` is finetuning-scheduler's to declare) is a contract
@@ -281,48 +281,49 @@ def support_mapping(support: Any) -> dict[str, Any]:
     return importlib.import_module("venngram.support").as_record(support).to_mapping()
 
 
-def check_recipe(recipe: Any, support: Any, *, analysis_backend: bool = False, flow: str = "value") -> list[str]:
-    """Every way ``recipe`` (a ``venngram.treatment.Treatment``) asks for something interpretune does not honour.
+def check_treatment(treatment: Any, support: Any, *, analysis_backend: bool = False, flow: str = "value") -> list[str]:
+    """Every way ``treatment`` (a ``venngram.treatment.Treatment``) asks for something interpretune does not
+    honour.
 
     Venngram's own ``check_support`` covers the declared record (ops, targets, token scopes, value sources,
     transforms, bases, reachable sites). This adds the refusals the record cannot express, the ones the apply path
     would raise (:func:`~interpretune.analysis.venngram.apply.op_refusal`): an op on a target kind it has no native
     mode for, a whole-activation op at a layer-free site, a unit set at a layered one, or an operand shape or
     parameter no native translation expresses yet. With ``analysis_backend``, the refusals are those of
-    :func:`~interpretune.analysis.venngram.apply.recipe_feature_interventions` instead. ``flow`` is the flow the
+    :func:`~interpretune.analysis.venngram.apply.treatment_feature_interventions` instead. ``flow`` is the flow the
     caller will apply (``value`` through ``fwd_w_intervention``, ``grad`` through ``bwd_w_intervention``), and an op on
     the other flow is a refusal. An op on a graph subset is checked against the derived graph-subset declaration
     (:func:`venngram_feature_subsets` on the analysis backend, :func:`venngram_subsets` on the model backend), which
     venngram's ``check_support`` leaves to it; on the model backend, also against the layout one latent model's columns
     admit (:func:`~interpretune.analysis.venngram.apply.graph_layout_refusal`).
 
-    A unit table the caller supplies is passed when the recipe is applied, so whether it has what a value reads is
+    A unit table the caller supplies is passed when the treatment is applied, so whether it has what a value reads is
     decided then (venngram checks the book's own tables when it reads the book).
     """
     vg_ops = _require_venngram()
-    refusals = list(vg_ops.check_support(recipe, support))
-    refusals += (_feature_subsets(support) if analysis_backend else _latent_subsets(support)).check_treatment(recipe)
-    for i, stage in enumerate(recipe.stages):
+    refusals = list(vg_ops.check_support(treatment, support))
+    refusals += (_feature_subsets(support) if analysis_backend else _latent_subsets(support)).check_treatment(treatment)
+    for i, stage in enumerate(treatment.stages):
         for j, op in enumerate(stage.ops):
             if getattr(op, "graph", None) is not None:
                 # the declaration above checks what it can express; the model backend adds its columns' layout
-                refusal = None if analysis_backend else graph_layout_refusal(recipe, stage, op, flow)
+                refusal = None if analysis_backend else graph_layout_refusal(treatment, stage, op, flow)
             elif analysis_backend:
-                refusal = feature_op_refusal(recipe, stage, op)
+                refusal = feature_op_refusal(treatment, stage, op)
             else:
-                refusal = op_refusal(recipe, stage, op, flow)
+                refusal = op_refusal(treatment, stage, op, flow)
             if refusal is not None:
                 refusals.append(f"stage {i} ({stage.site}) op {j} (`{op.op}`): {refusal}")
     return refusals
 
 
-def require_supported(recipe: Any, support: Any, *, analysis_backend: bool = False, flow: str = "value") -> None:
-    """Refuse a recipe this consumer cannot honour in full, by name, before anything runs.
+def require_supported(treatment: Any, support: Any, *, analysis_backend: bool = False, flow: str = "value") -> None:
+    """Refuse a treatment this consumer cannot honour in full, by name, before anything runs.
 
     Raises:
-        MisconfigurationException: Listing every refusal :func:`check_recipe` finds.
+        MisconfigurationException: Listing every refusal :func:`check_treatment` finds.
     """
-    if refusals := check_recipe(recipe, support, analysis_backend=analysis_backend, flow=flow):
+    if refusals := check_treatment(treatment, support, analysis_backend=analysis_backend, flow=flow):
         raise MisconfigurationException(
-            "This recipe asks for more than interpretune honours:\n" + "\n".join(f"- {r}" for r in refusals)
+            "This treatment asks for more than interpretune honours:\n" + "\n".join(f"- {r}" for r in refusals)
         )

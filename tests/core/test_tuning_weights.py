@@ -15,13 +15,13 @@ from venngram.patches import tensor_sha256, write_weight_patch  # noqa: E402
 from interpretune.testing.venngram_books import treatment_book
 from interpretune.analysis.backends.capabilities import PositionScope  # noqa: E402
 from interpretune.analysis.backends.interventions import InterventionSpec, apply_op  # noqa: E402
-from interpretune.analysis.venngram import load_recipe, recipe_interventions  # noqa: E402
+from interpretune.analysis.venngram import load_treatment, treatment_interventions  # noqa: E402
 from interpretune.tuning.weights import (  # noqa: E402
     _Delta,
     _Span,
     _Units,
     _Vector,
-    apply_recipe_weights,
+    apply_treatment_weights,
     apply_weight_patch,
     bias_patch,
     check_weight_equivalence,
@@ -96,7 +96,7 @@ def _view(model, doc=MAP):
     return MappedView(model, from_document(doc))
 
 
-def _recipe(weights, operands=None, sets=None):
+def _treatment(weights, operands=None, sets=None):
     sets = sets or {
         "down": {"component": "mlp.out", "layers": [1], "leaf": "weight"},
         "down_bias": {"component": "mlp.out", "layers": [1], "leaf": "bias"},
@@ -117,7 +117,7 @@ def _recipe(weights, operands=None, sets=None):
     }
     if operands:
         doc["operands"] = operands
-    return load_recipe(treatment_book(doc)).recipe
+    return load_treatment(treatment_book(doc)).treatment
 
 
 IDS = torch.tensor([[1, 4, 2, 9]])
@@ -255,18 +255,18 @@ def test_a_trainable_patch_is_an_adapter_and_a_permanent_one_is_written_into_the
         kept.remove()
 
 
-def test_a_recipes_weights_scale_units_along_the_unit_axis_and_reject_on_the_output_side(model):
+def test_a_treatments_weights_scale_units_along_the_unit_axis_and_reject_on_the_output_side(model):
     down = model.layers[1].mlp.down
     base = down.weight.detach().clone()
     u = torch.tensor([1.0, 0, 0, 0, 0, 0])
-    recipe = _recipe(
+    treatment = _treatment(
         [
             {"op": "scale", "target": {"set": "neurons"}, "value": {"dose": 0.0}},
             {"op": "reject", "target": {"set": "down"}, "operand": "concept", "params": {"fraction": 1.0}},
         ],
         operands={"concept": {"values": u.tolist(), "shape": [D], "basis": "model"}},
     )
-    handles = apply_recipe_weights(model, recipe, view=_view(model))
+    handles = apply_treatment_weights(model, treatment, view=_view(model))
     assert [h.target for h in handles] == ["layers.1.mlp.down.weight"] * 2
     want = base.clone()
     want[:, [2, 7]] = 0.0  # mlp.out's units are its input side: the columns of an [out, in] weight
@@ -277,8 +277,8 @@ def test_a_recipes_weights_scale_units_along_the_unit_axis_and_reject_on_the_out
     assert torch.equal(down.weight, base)
 
 
-def test_units_of_a_tensor_need_a_recorded_layout_and_a_failed_recipe_is_taken_back(model):
-    recipe = _recipe(
+def test_units_of_a_tensor_need_a_recorded_layout_and_a_failed_treatment_is_taken_back(model):
+    treatment = _treatment(
         [
             {"op": "scale", "target": {"set": "down"}, "value": {"dose": 2.0}},
             {"op": "scale", "target": {"set": "neurons"}, "value": {"dose": 0.0}},
@@ -286,7 +286,7 @@ def test_units_of_a_tensor_need_a_recorded_layout_and_a_failed_recipe_is_taken_b
     )
     base = model.layers[1].mlp.down.weight.detach().clone()
     with pytest.raises(ValueError, match="records no `layout`"):
-        apply_recipe_weights(model, recipe, view=_view(model, UNMAPPED_LAYOUT))
+        apply_treatment_weights(model, treatment, view=_view(model, UNMAPPED_LAYOUT))
     assert not hasattr(model.layers[1].mlp.down, "parametrizations")
     assert torch.equal(model.layers[1].mlp.down.weight, base)
 
@@ -315,8 +315,8 @@ def test_a_unit_scale_and_a_bias_patch_equal_their_activation_ops_on_the_model(m
 
     scaled = check_weight_equivalence(
         forward,
-        lambda: apply_recipe_weights(
-            model, _recipe([{"op": "scale", "target": {"set": "neurons"}, "value": {"dose": 3.0}}]), view=view
+        lambda: apply_treatment_weights(
+            model, _treatment([{"op": "scale", "target": {"set": "neurons"}, "value": {"dose": 3.0}}]), view=view
         ),
         lambda: _scale_inputs(down, [2, 7], 3.0),
     )
@@ -324,9 +324,9 @@ def test_a_unit_scale_and_a_bias_patch_equal_their_activation_ops_on_the_model(m
     dose = {4: 1.5}
     patched = check_weight_equivalence(
         forward,
-        lambda: apply_recipe_weights(
+        lambda: apply_treatment_weights(
             model,
-            _recipe(
+            _treatment(
                 [{"op": "add", "target": {"set": "down_bias"}, "operand": "patch"}],
                 operands={
                     "patch": {"values": bias_patch(down.weight.detach(), dose).tolist(), "shape": [D], "basis": "model"}
@@ -340,19 +340,19 @@ def test_a_unit_scale_and_a_bias_patch_equal_their_activation_ops_on_the_model(m
     # a change with no counterpart is told apart
     unequal = check_weight_equivalence(
         forward,
-        lambda: apply_recipe_weights(
-            model, _recipe([{"op": "scale", "target": {"set": "neurons"}, "value": {"dose": 3.0}}]), view=view
+        lambda: apply_treatment_weights(
+            model, _treatment([{"op": "scale", "target": {"set": "neurons"}, "value": {"dose": 3.0}}]), view=view
         ),
         lambda: _scale_inputs(down, [2], 3.0),
     )
     assert not unequal.equivalent and not hasattr(down, "parametrizations")
 
 
-def test_a_recipe_with_weights_is_refused_by_the_activation_path_until_they_are_applied(model):
-    recipe = _recipe([{"op": "scale", "target": {"set": "neurons"}, "value": {"dose": 0.0}}])
+def test_a_treatment_with_weights_is_refused_by_the_activation_path_until_they_are_applied(model):
+    treatment = _treatment([{"op": "scale", "target": {"set": "neurons"}, "value": {"dose": 0.0}}])
     with pytest.raises(MisconfigurationException, match="has a `weights` section"):
-        recipe_interventions(recipe, site_widths={})
-    assert recipe_interventions(recipe, site_widths={}, weights_applied=True) == {}
+        treatment_interventions(treatment, site_widths={})
+    assert treatment_interventions(treatment, site_widths={}, weights_applied=True) == {}
 
 
 def test_parameter_targets_are_declared_only_where_weights_are_materialized():
@@ -362,10 +362,10 @@ def test_parameter_targets_are_declared_only_where_weights_are_materialized():
     from interpretune.analysis.venngram import venngram_support
 
     record = InterventionSupport(position_scopes={PositionScope.ALL_POSITIONS}, ops={"add", "scale", "reject"})
-    recipe = _recipe([{"op": "scale", "target": {"set": "neurons"}, "value": {"dose": 0.0}}])
-    assert any("param_units" in r for r in check_support(recipe, venngram_support(record)))
+    treatment = _treatment([{"op": "scale", "target": {"set": "neurons"}, "value": {"dose": 0.0}}])
+    assert any("param_units" in r for r in check_support(treatment, venngram_support(record)))
     supported = venngram_support(record, weights=True)
-    assert {"param", "param_units"} <= supported.targets and check_support(recipe, supported) == []
+    assert {"param", "param_units"} <= supported.targets and check_support(treatment, supported) == []
 
 
 def _stage_doc(ops, tokens="all", site="mlp.out.hook_in"):
@@ -384,15 +384,16 @@ def _stage_doc(ops, tokens="all", site="mlp.out.hook_in"):
     }
 
 
-def _stage_recipe(ops, tokens="all", site="mlp.out.hook_in"):
-    return load_recipe(treatment_book(_stage_doc(ops, tokens=tokens, site=site))).recipe
+def _stage_treatment(ops, tokens="all", site="mlp.out.hook_in"):
+    return load_treatment(treatment_book(_stage_doc(ops, tokens=tokens, site=site))).treatment
 
 
-def _hooked(model, recipe):
-    """The recipe through interpretune's activation path: its payload, applied at each layer's ``down`` input."""
+def _hooked(model, treatment):
+    """The treatment through interpretune's activation path: its payload, applied at each layer's ``down``
+    input."""
     from interpretune.analysis.backends.interventions import apply_intervention
 
-    payload = recipe_interventions(recipe, site_widths={"mlp.out.hook_in": H})
+    payload = treatment_interventions(treatment, site_widths={"mlp.out.hook_in": H})
     hooks = []
     for pattern, specs in payload.items():
         layer = int(pattern.split(".")[1])
@@ -420,12 +421,12 @@ TRIPLE = {"op": "scale", "target": {"set": "units"}, "value": {"dose": 3.0}}
 
 # an ablation then a dose (the dose survives), and a dose then a scale (the later scale scales the dose too)
 @pytest.mark.parametrize("ops", [[SCALE, SHIFT], [SHIFT, TRIPLE]], ids=["ablate-then-dose", "dose-then-scale"])
-def test_a_per_neuron_recipe_at_scope_all_has_a_weight_form_equal_to_its_hooked_form(model, ops):
+def test_a_per_neuron_treatment_at_scope_all_has_a_weight_form_equal_to_its_hooked_form(model, ops):
     from interpretune.tuning.weights import weight_form
 
     view = _view(model)
-    recipe = _stage_recipe(ops)
-    handles = weight_form(model, recipe, view=view)
+    treatment = _stage_treatment(ops)
+    handles = weight_form(model, treatment, view=view)
     assert [h.target for h in handles] == [
         "layers.0.mlp.down.weight",
         "layers.0.mlp.down.bias",
@@ -435,7 +436,7 @@ def test_a_per_neuron_recipe_at_scope_all_has_a_weight_form_equal_to_its_hooked_
     for handle in reversed(handles):
         handle.remove()
     result = check_weight_equivalence(
-        lambda: model(IDS), lambda: weight_form(model, recipe, view=view), lambda: _hooked(model, recipe)
+        lambda: model(IDS), lambda: weight_form(model, treatment, view=view), lambda: _hooked(model, treatment)
     )
     assert result.equivalent, result
     for down in (layer.mlp.down for layer in model.layers):
@@ -449,12 +450,12 @@ def test_a_per_neuron_recipe_at_scope_all_has_a_weight_form_equal_to_its_hooked_
         ("all", "resid_post", "only unit ops at `mlp.out.hook_in`"),
     ],
 )
-def test_a_token_scoped_or_other_site_recipe_has_no_weight_form(model, tokens, site, match):
+def test_a_token_scoped_or_other_site_treatment_has_no_weight_form(model, tokens, site, match):
     from interpretune.tuning.weights import weight_form
 
     ops = [{"op": "scale", "target": {"set": "units"}, "value": {"dose": 0.0}}]
     with pytest.raises(ValueError, match=match):
-        weight_form(model, _stage_recipe(ops, tokens=tokens, site=site), view=_view(model))
+        weight_form(model, _stage_treatment(ops, tokens=tokens, site=site), view=_view(model))
 
 
 DOWN = "component:mlp.out & layers:1 & leaf:weight"
@@ -637,20 +638,22 @@ def _output_stage(ops, site="blocks.1.mlp.out.hook_out", tokens="all"):
     return {"site": site, "tokens": tokens, "ops": ops}
 
 
-def _output_recipe(*stages, operand=SPAN):
+def _output_treatment(*stages, operand=SPAN):
     doc = _stage_doc([SCALE])  # its book and model; the stages below replace its own
     values, shape = operand.flatten().tolist(), list(operand.shape)
     doc["operands"] = {"span": {"values": values, "shape": shape, "basis": "unfolded"}}
     doc["stages"] = list(stages)
-    return load_recipe(treatment_book(doc)).recipe
+    return load_treatment(treatment_book(doc)).treatment
 
 
-def _hooked_both(model, recipe):
-    """The recipe through interpretune's activation path, at each layer's ``down`` input and output."""
+def _hooked_both(model, treatment):
+    """The treatment through interpretune's activation path, at each layer's ``down`` input and output."""
     from interpretune.analysis.backends.interventions import apply_intervention
     from interpretune.tuning.weights import weight_form_site_widths
 
-    payload = recipe_interventions(recipe, site_widths=weight_form_site_widths(model, recipe, view=_view(model)))
+    payload = treatment_interventions(
+        treatment, site_widths=weight_form_site_widths(model, treatment, view=_view(model))
+    )
     hooks = []
     for pattern, specs in payload.items():
         down = model.layers[int(pattern.split(".")[1])].mlp.down
@@ -685,16 +688,16 @@ def test_an_output_span_op_has_a_weight_form_equal_to_its_hooked_form(model, op,
     from interpretune.tuning.weights import weight_form, weight_form_site_widths
 
     view = _view(model)
-    recipe = _output_recipe(_output_stage([op]), operand=operand)
-    assert weight_form_site_widths(model, recipe, view=view) == {"mlp.out.hook_out": D}
-    handles = weight_form(model, recipe, view=view)
+    treatment = _output_treatment(_output_stage([op]), operand=operand)
+    assert weight_form_site_widths(model, treatment, view=view) == {"mlp.out.hook_out": D}
+    handles = weight_form(model, treatment, view=view)
     assert [h.target for h in handles] == ["layers.1.mlp.down.weight", "layers.1.mlp.down.bias"]
     for handle in reversed(handles):
         handle.remove()
-    moved = check_weight_equivalence(lambda: model(IDS), lambda: [], lambda: _hooked_both(model, recipe))
+    moved = check_weight_equivalence(lambda: model(IDS), lambda: [], lambda: _hooked_both(model, treatment))
     assert not moved.equivalent, f"the hooked form left the output unmoved ({moved}), so equivalence would be vacuous"
     result = check_weight_equivalence(
-        lambda: model(IDS), lambda: weight_form(model, recipe, view=view), lambda: _hooked_both(model, recipe)
+        lambda: model(IDS), lambda: weight_form(model, treatment, view=view), lambda: _hooked_both(model, treatment)
     )
     assert result.equivalent, result
     assert not hasattr(model.layers[1].mlp.down, "parametrizations")
@@ -706,13 +709,13 @@ def test_an_output_rejection_composes_with_the_unit_ops_at_the_input(model):
     view = _view(model)
     # the rejection's stage comes first, yet acts after the input's ops, as in the forward
     units = {"site": "mlp.out.hook_in", "tokens": "all", "ops": [SCALE, SHIFT]}
-    recipe = _output_recipe(_output_stage([REJECT]), units)
-    assert weight_form_site_widths(model, recipe, view=view) == {"mlp.out.hook_in": H, "mlp.out.hook_out": D}
+    treatment = _output_treatment(_output_stage([REJECT]), units)
+    assert weight_form_site_widths(model, treatment, view=view) == {"mlp.out.hook_in": H, "mlp.out.hook_out": D}
     base = model(IDS)
-    moved = check_weight_equivalence(lambda: model(IDS), lambda: [], lambda: _hooked_both(model, recipe))
+    moved = check_weight_equivalence(lambda: model(IDS), lambda: [], lambda: _hooked_both(model, treatment))
     assert not moved.equivalent, moved
     result = check_weight_equivalence(
-        lambda: model(IDS), lambda: weight_form(model, recipe, view=view), lambda: _hooked_both(model, recipe)
+        lambda: model(IDS), lambda: weight_form(model, treatment, view=view), lambda: _hooked_both(model, treatment)
     )
     assert result.equivalent, result
     assert torch.equal(model(IDS), base)
@@ -731,4 +734,4 @@ def test_an_output_stage_with_no_exact_weight_form_is_refused(model, stage, matc
     from interpretune.tuning.weights import weight_form
 
     with pytest.raises(ValueError, match=match):
-        weight_form(model, _output_recipe(stage, operand=VECTOR), view=_view(model))
+        weight_form(model, _output_treatment(stage, operand=VECTOR), view=_view(model))

@@ -1,6 +1,6 @@
 r"""
-A Recipe Op's Members and Values
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+A Treatment Op's Members and Values
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 What a unit or feature target names, and the value each of its members takes. Venngram declares a value's source and
 its transforms and leaves evaluating them to the consumer, so this is where Interpretune evaluates them, checked against
@@ -12,9 +12,9 @@ keyed by ``(layer, unit)``. A table the caller supplies replaces the book's tabl
 compute a table's values, and a member the column has no row for is refused rather than dropped, since a treatment
 missing a member is a different treatment.
 
-The transforms run in the order the recipe writes them, each over the values the last one produced, whatever the
+The transforms run in the order the treatment writes them, each over the values the last one produced, whatever the
 value's source. The two that read the unit table (``sign_of`` and ``sign_aware_scale``) apply only to a table-sourced
-value, as venngram refuses them on a dose when it reads a recipe:
+value, as venngram refuses them on a dose when it reads a treatment:
 
 - ``scale``: $v \cdot f$ for the ``factor`` $f$;
 - ``abs``: $\lvert v \rvert$;
@@ -114,7 +114,7 @@ def normalized_unit_doses(
     return values * median / norms
 
 
-def target_kind(recipe: Any, op: Any) -> str:
+def target_kind(treatment: Any, op: Any) -> str:
     """``activation``, ``units`` or ``features``, the last for any set naming ``features``.
 
     Venngram's ``Op.target_kind`` reads a set with both ``features`` and ``units`` as units. Here it is a feature
@@ -122,20 +122,20 @@ def target_kind(recipe: Any, op: Any) -> str:
     on a graph subset keeps venngram's kind (``graph_nodes``, or ``graph_complement`` for a restriction).
     """
     if getattr(op, "graph", None) is not None:
-        return op.target_kind(recipe.book)
+        return op.target_kind(treatment.book)
     if op.target is None:
         return "activation"
     from venngram.address import Term
 
-    term = recipe.book.sets()[op.target]
+    term = treatment.book.sets()[op.target]
     if not isinstance(term, Term):
         return "units"  # a composed target: venngram refuses any composition but one of unit sets when it reads it
-    return "features" if term.features is not None else op.target_kind(recipe.book)
+    return "features" if term.features is not None else op.target_kind(treatment.book)
 
 
 def _explicit(indices: Any, name: str, what: str) -> tuple[int, ...]:
     if indices.indices is None:
-        raise MisconfigurationException(f"set `{name}` names a slice of {what}; a recipe needs explicit {what}")
+        raise MisconfigurationException(f"set `{name}` names a slice of {what}; a treatment needs explicit {what}")
     return tuple(indices.indices)
 
 
@@ -145,12 +145,12 @@ def _explicit_layers(term: Any, name: str) -> tuple[int, ...]:
     return tuple(term.layers.indices)
 
 
-def target_members(recipe: Any, op: Any) -> list[Member]:
+def target_members(treatment: Any, op: Any) -> list[Member]:
     """The ``(layer, unit)`` pairs a unit or feature target names.
 
     A feature target names its features in ``units``, or directly in ``features`` (``features: "3,7"``), as venngram's
-    recipes do. A ``features`` value that is a name and comes with no ``units`` names a whole latent space. A composed
-    unit target (``@a & @b``) lists the members venngram resolves for it (see :func:`_composed_members`).
+    treatments do. A ``features`` value that is a name and comes with no ``units`` names a whole latent space. A
+    composed unit target (``@a & @b``) lists the members venngram resolves for it (see :func:`_composed_members`).
 
     Raises:
         MisconfigurationException: If the set does not name explicit layers and members, or venngram cannot resolve a
@@ -159,9 +159,9 @@ def target_members(recipe: Any, op: Any) -> list[Member]:
     from venngram.address import Term
 
     name = op.target
-    term = recipe.book.sets()[name]
+    term = treatment.book.sets()[name]
     if not isinstance(term, Term):
-        return _composed_members(recipe, op)
+        return _composed_members(treatment, op)
     units = term.units
     if units is None:
         named = term.features or ""
@@ -177,7 +177,7 @@ def target_members(recipe: Any, op: Any) -> list[Member]:
     return [(layer, u) for layer in _explicit_layers(term, name) for u in flat]
 
 
-def _composed_members(recipe: Any, op: Any) -> list[Member]:
+def _composed_members(treatment: Any, op: Any) -> list[Member]:
     """A composed unit target's members (``@a & @b``, ``@a - @control``), as venngram resolves the composition.
 
     Venngram lists them in order of first appearance whatever the op's value is (``Op.unit_members``), as a single
@@ -187,15 +187,15 @@ def _composed_members(recipe: Any, op: Any) -> list[Member]:
     from venngram.errors import AddressError
 
     try:
-        return list(op.unit_members(recipe.book))
+        return list(op.unit_members(treatment.book))
     except AddressError as err:
         raise MisconfigurationException(str(err)) from err
 
 
-def member_refusal(recipe: Any, op: Any) -> str | None:
+def member_refusal(treatment: Any, op: Any) -> str | None:
     """Why a unit or feature target's members cannot be listed, or ``None`` when they can."""
     try:
-        target_members(recipe, op)
+        target_members(treatment, op)
     except MisconfigurationException as e:
         return str(e)
     return None
@@ -294,14 +294,14 @@ _TRANSFORMS: dict[str, Callable[[Mapping[Member, float], Mapping[str, Any], _Eva
 Table = Mapping[str, Mapping[Member, float]]
 
 
-def _unit_table(recipe: Any, op: Any, name: str, tables: Mapping[str, Table], where: str) -> Table:
+def _unit_table(treatment: Any, op: Any, name: str, tables: Mapping[str, Table], where: str) -> Table:
     """The unit table ``name`` an op's value reads: the caller's, else the book's, over the rows of the stack the
     op's target sits in."""
     from venngram.errors import AddressError
 
     if name in tables:
         return tables[name]
-    book = recipe.book
+    book = treatment.book
     if name not in getattr(book, "tables", {}):
         raise MisconfigurationException(
             f"{where}: the value reads table `{name}`, which neither the book's `tables` nor the caller supplies"
@@ -314,7 +314,7 @@ def _unit_table(recipe: Any, op: Any, name: str, tables: Mapping[str, Table], wh
 
 
 def _starting_values(
-    recipe: Any, op: Any, members: list[Member], tables: Mapping[str, Table], where: str
+    treatment: Any, op: Any, members: list[Member], tables: Mapping[str, Table], where: str
 ) -> tuple[Table, dict[Member, float]]:
     """The unit table a value reads (empty unless table-sourced) and each member's value before transforms."""
     value = op.value
@@ -323,22 +323,22 @@ def _starting_values(
     if value.source == "doses":
         doses = value.doses or {}
         return {}, {(ly, u): float(doses[ly][u]) for ly, u in members if u in doses.get(ly, {})}
-    table = _unit_table(recipe, op, value.table, tables, where)
+    table = _unit_table(treatment, op, value.table, tables, where)
     return table, _Evaluation(table, {}, {}, where).column(value.column, members)
 
 
 def member_values(
-    recipe: Any,
+    treatment: Any,
     op: Any,
     *,
     tables: Mapping[str, Table] | None = None,
     statistics: Mapping[str, Statistic] | None = None,
-    where: str = "<recipe>",
+    where: str = "<treatment>",
 ) -> dict[Member, float]:
     """``(layer, unit) -> value`` for a unit or feature target (a ``doses`` table may leave members undosed).
 
     Args:
-        recipe: The venngram treatment the op belongs to; its book gives the unit tables the caller does not.
+        treatment: The venngram treatment the op belongs to; its book gives the unit tables the caller does not.
         op: The op whose target's members take values.
         tables: Unit tables by name, each replacing the book's table of that name.
         statistics: Statistics the ``normalize`` and ``statistic`` transforms read, by name.
@@ -354,7 +354,7 @@ def member_values(
         raise MisconfigurationException(
             f"{where}: {reads} read the unit table, so apply only to a `from` value, not `{value.source}`"
         )
-    table, values = _starting_values(recipe, op, target_members(recipe, op), tables or {}, where)
+    table, values = _starting_values(treatment, op, target_members(treatment, op), tables or {}, where)
     ctx = _Evaluation(table, values, statistics or {}, where)
     for transform in value.transform:
         values = _TRANSFORMS[transform.name](values, transform.params, ctx)

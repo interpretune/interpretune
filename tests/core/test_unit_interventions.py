@@ -71,21 +71,21 @@ def test_mapping_payloads_keep_their_selection_after_canonicalization():
 
 @pytest.mark.parametrize("op", ["add", "scale", "replace"])
 def test_export_and_reimport_preserve_selected_values_including_zeros(op):
-    from interpretune.analysis.venngram import export_book, load_recipe, recipe_interventions
+    from interpretune.analysis.venngram import export_book, load_treatment, treatment_interventions
 
     hook = "blocks.0.hook_resid_post"
     spec = InterventionSpec(torch.tensor([0.0, 2.0]), op=op, unit_indices=(3, 1))
     doc = export_book({hook: spec}, name="selected", model_id="m", revision="r")
-    recipe = load_recipe(doc).recipe
-    (restored,) = recipe_interventions(recipe, site_widths={"hook_resid_post": 4})[hook]
+    treatment = load_treatment(doc).treatment
+    (restored,) = treatment_interventions(treatment, site_widths={"hook_resid_post": 4})[hook]
     x = torch.arange(8, dtype=torch.float32).reshape(1, 2, 4)
     torch.testing.assert_close(
         apply_intervention(x.clone(), spec, last_pos=1), apply_intervention(x.clone(), restored, last_pos=1)
     )
-    assert recipe.stages[0].ops[0].unit_doses(recipe.book) == {(0, 3): 0.0, (0, 1): 2.0}
+    assert treatment.stages[0].ops[0].unit_doses(treatment.book) == {(0, 3): 0.0, (0, 1): 2.0}
 
 
-def test_export_refuses_a_selected_clamp_the_recipe_registry_cannot_express():
+def test_export_refuses_a_selected_clamp_the_treatment_registry_cannot_express():
     from interpretune.analysis.venngram import export_book
     from interpretune.utils import MisconfigurationException
 

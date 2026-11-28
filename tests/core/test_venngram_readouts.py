@@ -12,8 +12,8 @@ from interpretune.analysis.backends.capabilities import InterventionSupport, Pos
 from interpretune.analysis.venngram import (
     evaluate_readout_case,
     executed_readouts,
-    load_recipe,
-    recipe_readout,
+    load_treatment,
+    treatment_readout,
     register_readout_executor,
     venngram_support,
 )
@@ -73,7 +73,7 @@ LOGIT_DIFFERENCE = {
 
 
 def _readout(readout, **kw):
-    return recipe_readout(load_recipe(treatment_book(_doc(readout, **kw))).recipe, n_layers=8)
+    return treatment_readout(load_treatment(treatment_book(_doc(readout, **kw))).treatment, n_layers=8)
 
 
 def _inputs(seed=0):
@@ -190,10 +190,10 @@ class TestDeclaredReadout:
         logits, acts = _inputs()
         torch.testing.assert_close(readout(logits, acts), logits[:, -1, B].sum())
 
-    def test_a_recipe_written_before_readouts_leaves_the_default(self):
+    def test_a_treatment_written_before_readouts_leaves_the_default(self):
         doc = _doc(schema=2, operands={})
         del doc["operands"]
-        assert recipe_readout(load_recipe(treatment_book(doc)).recipe, n_layers=8) is None
+        assert treatment_readout(load_treatment(treatment_book(doc)).treatment, n_layers=8) is None
 
 
 class TestRefusals:
@@ -219,10 +219,12 @@ class TestRefusals:
         logits, acts = _inputs()
         torch.testing.assert_close(readout(logits, acts), (logits[:, -1, A] - logits[:, -1, B]).sum())
 
-    def test_a_recipe_with_no_gradient_stage_is_refused(self):
+    def test_a_treatment_with_no_gradient_stage_is_refused(self):
         stage = {"site": "blocks.3.hook_out", "tokens": "last", "ops": [{"op": "scale", "value": {"dose": 0.0}}]}
         with pytest.raises(MisconfigurationException, match="has no stage acting on a gradient"):
-            recipe_readout(load_recipe(treatment_book(_doc(schema=2, operands={}, stages=[stage]))).recipe, n_layers=8)
+            treatment_readout(
+                load_treatment(treatment_book(_doc(schema=2, operands={}, stages=[stage]))).treatment, n_layers=8
+            )
 
     def test_a_term_mixing_the_logits_with_a_block_site_is_refused(self):
         with pytest.raises(MisconfigurationException, match=r"mixes the logits .* with block sites \['hook_in'\]"):
@@ -247,9 +249,9 @@ class TestRefusals:
 
     def test_an_operand_outside_the_declared_bases_or_of_another_width_is_refused(self):
         term = {"reduce": "project", "set": "read", "tokens": "last", "operand": "direction"}
-        recipe = load_recipe(treatment_book(_doc({"terms": [term]}))).recipe
+        treatment = load_treatment(treatment_book(_doc({"terms": [term]}))).treatment
         with pytest.raises(MisconfigurationException, match="basis `jlens_folded`, which is not one of"):
-            recipe_readout(recipe, n_layers=8, bases=frozenset({"vocab"}))
+            treatment_readout(treatment, n_layers=8, bases=frozenset({"vocab"}))
         operands = {"direction": {"values": [1.0, 2.0], "shape": [2], "basis": "jlens_folded"}}
         readout = _readout({"terms": [term]}, operands=operands)
         with pytest.raises(MisconfigurationException, match="operand of 2 values for 6 addressed units"):
@@ -280,11 +282,13 @@ def test_the_support_record_declares_the_executed_reductions_only_where_it_acts_
     assert venngram_support(values).readouts == frozenset()
 
 
-def test_check_recipe_refuses_a_reduction_the_record_does_not_declare():
-    from interpretune.analysis.venngram import check_recipe
+def test_check_treatment_refuses_a_reduction_the_record_does_not_declare():
+    from interpretune.analysis.venngram import check_treatment
 
-    recipe = load_recipe(treatment_book(_doc({"terms": [{"reduce": "norm", "set": "read", "tokens": "last"}]}))).recipe
+    treatment = load_treatment(
+        treatment_book(_doc({"terms": [{"reduce": "norm", "set": "read", "tokens": "last"}]}))
+    ).treatment
     both = InterventionSupport(position_scopes={PositionScope.LAST_TOKEN}, ops={"scale"}, of={"value", "grad"})
     narrowed = copy.replace(venngram_support(both), readouts=frozenset({"sum"}))
-    assert any("reduction `norm` is not computed" in r for r in check_recipe(recipe, narrowed, flow="grad"))
-    assert check_recipe(recipe, venngram_support(both), flow="grad") == []
+    assert any("reduction `norm` is not computed" in r for r in check_treatment(treatment, narrowed, flow="grad"))
+    assert check_treatment(treatment, venngram_support(both), flow="grad") == []

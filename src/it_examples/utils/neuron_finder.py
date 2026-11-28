@@ -5,7 +5,7 @@ dose signed and in units of :math:`m_\ell / \lVert W_u \rVert_2`: the layer's me
 neuron's down-projection weights. :func:`settings_book` carries a list of them as a venngram checkpoint book, the units
 in one set at ``point:mlp.out.hook_in`` and the doses in a treatment beside it, written in that unit through a
 ``statistic`` transform. :func:`dose_unit` computes the statistic for one model, so
-``recipe_interventions(..., statistics={"dose_unit": dose_unit(...)})`` steers in activation units.
+``treatment_interventions(..., statistics={"dose_unit": dose_unit(...)})`` steers in activation units.
 """
 
 from __future__ import annotations
@@ -86,7 +86,7 @@ def settings_book(
     multiplied by the per-neuron ``statistic`` the caller supplies (:func:`dose_unit`).
 
     Returns:
-        The book as a mapping, ready for ``yaml.safe_dump`` or ``interpretune.analysis.venngram.load_recipe``.
+        The book as a mapping, ready for ``yaml.safe_dump`` or ``interpretune.analysis.venngram.load_treatment``.
     """
     parsed = parse_settings(settings)
     units: dict[int, list[int]] = {}
@@ -355,13 +355,13 @@ def screen(
 def book_payload(book: Mapping[str, Any], width: int, unit_sizes: Mapping[tuple[int, int], float]) -> dict:
     """The backend intervention payload of a :func:`settings_book`'s treatment, its doses multiplied by
     ``unit_sizes`` (the book's ``statistic``, per ``(layer, unit)``)."""
-    from interpretune.analysis.venngram import load_recipe, recipe_interventions
+    from interpretune.analysis.venngram import load_treatment, treatment_interventions
 
     (op,) = book["treatments"]["steer"]["stages"][0]["ops"]
     (transform,) = op["value"]["transform"]
-    recipe = load_recipe(book).recipe
-    return recipe_interventions(
-        recipe, site_widths={SITE: width}, statistics={transform["statistic"]["name"]: dict(unit_sizes)}
+    treatment = load_treatment(book).treatment
+    return treatment_interventions(
+        treatment, site_widths={SITE: width}, statistics={transform["statistic"]["name"]: dict(unit_sizes)}
     )
 
 

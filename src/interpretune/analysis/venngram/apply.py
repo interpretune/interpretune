@@ -1,12 +1,12 @@
 r"""
-Applying a Recipe Through Native Interventions
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Applying a Treatment Through Native Interventions
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-A supported recipe is translated into interpretune's own intervention payload, the raw mapping every backend
+A supported treatment is translated into interpretune's own intervention payload, the raw mapping every backend
 canonicalizes with :func:`~interpretune.analysis.backends.interventions.build_intervention_dict` once concrete
 hook shapes are known. Each op becomes one
 :class:`~interpretune.analysis.backends.interventions.InterventionSpec` per layer it acts at, keyed by the hook
-pattern ``blocks.<layer>.<site>`` and appended in recipe order, so the backend's left-to-right fold applies the ops
+pattern ``blocks.<layer>.<site>`` and appended in treatment order, so the backend's left-to-right fold applies the ops
 as venngram orders them. The stage's token scope is the spec's ``position_scope`` (``all`` -> ``all_positions``,
 ``last`` -> ``last_token``); an op may not override its stage's scope (venngram refuses that at parse).
 
@@ -27,8 +27,8 @@ native mode here, since a spec replaces the whole tensor; circuit-tracer's featu
 
 **Whole-activation ops** (no ``target``) name no layer of their own, so their stage names a layered site,
 ``blocks.<layer>.<site>``. A layer-free one is refused rather than applied at a guessed layer or at every
-layer. The operand (a vector, a pair, or a subspace stacked on its leading axis) is read from the recipe inline or
-from its sidecar, relative to the recipe's own directory:
+layer. The operand (a vector, a pair, or a subspace stacked on its leading axis) is read from the treatment inline or
+from its sidecar, relative to the treatment's own directory:
 
 - ``add`` / ``replace``: the operand vector, times the op's ``dose`` when it has one (``add`` through
   ``scale_factor``; ``replace``, which ignores ``scale_factor``, by scaling the tensor). Without an operand, the
@@ -42,10 +42,10 @@ from its sidecar, relative to the recipe's own directory:
 
 The caller supplies each unit-targeted site's width (from the model's own configuration: the MLP hidden width for
 ``mlp.out.hook_in`` / ``hook_mlp_hidden_in``, the residual width for ``mlp.hook_out``), because the width is a
-fact of the checkpoint the recipe pins, not of the recipe, and guessing it from the largest unit named would
+fact of the checkpoint the treatment pins, not of the treatment, and guessing it from the largest unit named would
 silently truncate a dose table that names a unit past the guess. A supplied width also checks an operand's.
 
-:func:`recipe_feature_interventions` is the analysis-backend path: a feature ``replace``, ``add`` or ``scale`` at
+:func:`treatment_feature_interventions` is the analysis-backend path: a feature ``replace``, ``add`` or ``scale`` at
 explicit positions becomes circuit-tracer's ``(layer, position, feature_idx, value)`` tuples. A tuple sets a value, so
 ``add`` and ``scale`` are computed from the feature's clean activation, which the backend captures first
 (``capture_feature_activations``, declared by ``captures_clean_activations``). The values are computed here and passed
@@ -62,11 +62,11 @@ graph and reports which of its nodes that graph selects and what share of the gr
 of how much of the reasoning the subset describes transferred.
 
 The same graph-targeted ops apply on the **model-backend surface** where the subset's space is the latent model
-attached at the stage's site: :func:`recipe_interventions` (given ``token_ids``) places each node by its anchor and
+attached at the stage's site: :func:`treatment_interventions` (given ``token_ids``) places each node by its anchor and
 writes it at the latent sub-hook, ``blocks.<layer>.<site>.hook_sae_acts_post``, as one spec per layer and position
 acting on that position's features alone (``unit_indices``). ``replace`` sets them to the node's value, and ``add``
-adds it to the activation the sub-hook sees, which needs no clean capture (and, where the recipe also intervenes at an
-earlier layer, is relative to what that intervention propagates to). A node whose value is a vector (``value_shape:
+adds it to the activation the sub-hook sees, which needs no clean capture (and, where the treatment also intervenes at
+an earlier layer, is relative to what that intervention propagates to). A node whose value is a vector (``value_shape:
 [d]``) is a block: its index $b$ names the $d$ contiguous columns from $b d$, the layout a block-sparse featurizer's
 latent model has (:func:`~interpretune.analysis.venngram.latent_edits.block_edit_spec`). One latent model is attached
 at a hook, so a stage's nodes must share one space, and a cross-layer transcoder's nodes (one feature writing at
@@ -83,9 +83,9 @@ model's. As circuit-tracer's feature tuples it would enumerate each member at ev
 refuses it.
 
 **Gradient-targeted ops** are unit- or feature-targeted ops whose target set addresses ``of: grad``: the gradient with
-respect to those units of the activation at the site. ``recipe_interventions(..., flow="grad")`` translates them into
+respect to those units of the activation at the site. ``treatment_interventions(..., flow="grad")`` translates them into
 the same specs, for the backward surface (``bwd_w_intervention``, the ``model_bwd_intervention`` op), and refuses the
-recipe's value ops there, as the default ``flow="value"`` refuses its gradient ops: one translation, one flow.
+treatment's value ops there, as the default ``flow="value"`` refuses its gradient ops: one translation, one flow.
 
 Anything the declaration does not cover is refused by
 :func:`~interpretune.analysis.venngram.support.require_supported`, which lists every refusal this module would
@@ -118,7 +118,7 @@ from interpretune.analysis.venngram.values import (
 )
 from interpretune.utils import MisconfigurationException
 
-#: Recipe token scopes by their interpretune position-scope names.
+#: Treatment token scopes by their interpretune position-scope names.
 _POSITION_SCOPES = {
     "all": PositionScope.ALL_POSITIONS,
     "last": PositionScope.LAST_TOKEN,
@@ -132,7 +132,7 @@ _UNIT_OPS = frozenset(_DENSE_UNIT_OPS) | {"replace"}
 #: The whole-activation ops this path translates; each applies as the interpretune op of the same name.
 _ACTIVATION_OPS = frozenset({"add", "replace", "scale", "project", "reject", "patch", "clamp"})
 
-#: Every recipe op this module translates (for at least one target kind).
+#: Every treatment op this module translates (for at least one target kind).
 APPLIED_OPS = frozenset(_UNIT_OPS) | _ACTIVATION_OPS
 
 #: The feature ops a feature tuple's value is computed for: ``replace`` sets the op's value; ``add`` and ``scale`` set a
@@ -172,13 +172,13 @@ def _value_refusal(op: Any) -> str | None:
     return None
 
 
-def _member_refusal(recipe: Any, stage: Any, op: Any, kind: str) -> str | None:
+def _member_refusal(treatment: Any, stage: Any, op: Any, kind: str) -> str | None:
     """Why a unit or feature target cannot take the unit path, or ``None`` when it can."""
     layer, site = split_site(stage.site)
     if kind == "features" and op.op == "replace":
         return (
             "a feature-targeted `replace` has no native translation at a sub-hook: a spec replaces the whole tensor"
-            " (`recipe_feature_interventions` gives circuit-tracer's tuples)"
+            " (`treatment_feature_interventions` gives circuit-tracer's tuples)"
         )
     if op.op not in _UNIT_OPS:
         return f"a {kind[:-1]}-targeted `{op.op}` has no native translation (supported: {sorted(_UNIT_OPS)})"
@@ -188,16 +188,16 @@ def _member_refusal(recipe: Any, stage: Any, op: Any, kind: str) -> str | None:
         return f"a {kind[:-1]} set names its own layers, so its stage names the layer-free site, not `{stage.site}`"
     if kind == "features" and site.endswith(LATENT_SUBHOOK):
         return f"a feature target's stage names the hooked site; `{LATENT_SUBHOOK}` is implied, not `{site}`"
-    return member_refusal(recipe, op)
+    return member_refusal(treatment, op)
 
 
-def _flow_refusal(recipe: Any, op: Any, flow: str) -> str | None:
+def _flow_refusal(treatment: Any, op: Any, flow: str) -> str | None:
     """Why an op acting on one flow cannot be translated for the surface applying the other: the forward surface writes
     activation values and the backward surface writes gradients, so translating it would apply the op to a different
     tensor. A target set addressing ``of: grad`` names the gradient through those units; an op with no target acts on
     the value.
     """
-    acts_on = "value" if op.target is None else op.target_of(recipe.book)
+    acts_on = "value" if op.target is None else op.target_of(treatment.book)
     if acts_on == flow:
         return None
     if acts_on == "grad":
@@ -206,22 +206,22 @@ def _flow_refusal(recipe: Any, op: Any, flow: str) -> str | None:
             "it with `flow='grad'` and apply it through `bwd_w_intervention`, rather than to the value"
         )
     return (
-        "it acts on the activation value, and this translation is for gradients: a recipe's ops are applied one flow "
-        "at a time, so translate it with `flow='value'` and apply it through `fwd_w_intervention`"
+        "it acts on the activation value, and this translation is for gradients: a treatment's ops are applied one "
+        "flow at a time, so translate it with `flow='value'` and apply it through `fwd_w_intervention`"
     )
 
 
-def op_refusal(recipe: Any, stage: Any, op: Any, flow: str = "value") -> str | None:
-    """Why ``op`` (at ``stage`` of ``recipe``) cannot be translated for the ``flow`` surface (``value`` for
+def op_refusal(treatment: Any, stage: Any, op: Any, flow: str = "value") -> str | None:
+    """Why ``op`` (at ``stage`` of ``treatment``) cannot be translated for the ``flow`` surface (``value`` for
     ``fwd_w_intervention``, ``grad`` for ``bwd_w_intervention``), or ``None`` when it can."""
-    if (refusal := _flow_refusal(recipe, op, flow)) is not None:
+    if (refusal := _flow_refusal(treatment, op, flow)) is not None:
         return refusal
     if getattr(op, "graph", None) is not None:
-        return _graph_latent_refusal(recipe, stage, op) or graph_layout_refusal(recipe, stage, op, flow)
+        return _graph_latent_refusal(treatment, stage, op) or graph_layout_refusal(treatment, stage, op, flow)
     layer, _ = split_site(stage.site)
-    kind = target_kind(recipe, op)
+    kind = target_kind(treatment, op)
     if kind in ("units", "features"):
-        return _member_refusal(recipe, stage, op, kind)
+        return _member_refusal(treatment, stage, op, kind)
     value = op.value
     if (refusal := _value_refusal(op)) is not None:
         return refusal
@@ -232,14 +232,14 @@ def op_refusal(recipe: Any, stage: Any, op: Any, flow: str = "value") -> str | N
     if value is not None and value.source != "dose":
         return "a whole-activation op takes a single `dose`, not a per-unit table"
     if op.op == "project":
-        if recipe.operands[op.operand].kind != "vector":
+        if treatment.operands[op.operand].kind != "vector":
             return "projecting onto a subspace has no native translation yet (a vector operand projects)"
         if op.params.get("fraction", 1.0) != 1.0:
             return "a `project` fraction below 1 has no native translation yet (fraction 1 projects)"
     return None
 
 
-def _graph_op_refusal(recipe: Any, stage: Any, op: Any) -> str | None:
+def _graph_op_refusal(treatment: Any, stage: Any, op: Any) -> str | None:
     """Why a graph-targeted op cannot become circuit-tracer feature tuples, or ``None`` when it can."""
     if op.outside is not None:
         return (
@@ -248,7 +248,7 @@ def _graph_op_refusal(recipe: Any, stage: Any, op: Any) -> str | None:
         )
     if op.op not in GRAPH_TUPLE_OPS:
         return f"circuit-tracer's feature tuples apply {sorted(GRAPH_TUPLE_OPS)} to a graph target, not `{op.op}`"
-    for name, space in sorted(_graph_spaces(recipe, stage, op).items()):
+    for name, space in sorted(_graph_spaces(treatment, stage, op).items()):
         if space.kind not in GRAPH_TUPLE_FEATURIZERS:
             return (
                 f"space `{name}` is a `{space.kind}` featurizer, which graph targets do not yet support:"
@@ -261,15 +261,15 @@ def _graph_op_refusal(recipe: Any, stage: Any, op: Any) -> str | None:
     return None
 
 
-def _graph_spaces(recipe: Any, stage: Any, op: Any) -> dict[str, Any]:
+def _graph_spaces(treatment: Any, stage: Any, op: Any) -> dict[str, Any]:
     """The spaces of a graph's feature nodes at the stage's site, by name."""
-    graph = recipe.book.graphs[op.graph]
+    graph = treatment.book.graphs[op.graph]
     return {
         str(n.space): graph.spaces[str(n.space)] for n in graph.nodes if n.kind == "feature" and n.site == stage.site
     }
 
 
-def _graph_latent_refusal(recipe: Any, stage: Any, op: Any) -> str | None:
+def _graph_latent_refusal(treatment: Any, stage: Any, op: Any) -> str | None:
     """Why a graph-targeted op is not one the model-backend surface declares
     (:func:`~interpretune.analysis.venngram.
 
@@ -280,7 +280,7 @@ def _graph_latent_refusal(recipe: Any, stage: Any, op: Any) -> str | None:
             return "a restriction writes its universe's complement with a `replace` and a `dose` (0 ablates)"
     elif op.op not in GRAPH_TUPLE_OPS:
         return f"a graph target at a latent sub-hook applies {sorted(GRAPH_TUPLE_OPS)}, not `{op.op}`"
-    for name, space in sorted(_graph_spaces(recipe, stage, op).items()):
+    for name, space in sorted(_graph_spaces(treatment, stage, op).items()):
         if space.kind not in GRAPH_LATENT_FEATURIZERS:
             return (
                 f"space `{name}` is a `{space.kind}` featurizer, which a latent sub-hook does not place: one latent"
@@ -291,10 +291,10 @@ def _graph_latent_refusal(recipe: Any, stage: Any, op: Any) -> str | None:
     return None
 
 
-def graph_layout_refusal(recipe: Any, stage: Any, op: Any, flow: str = "value") -> str | None:
+def graph_layout_refusal(treatment: Any, stage: Any, op: Any, flow: str = "value") -> str | None:
     """Why a graph-targeted op cannot be written on one attached latent model's columns for the ``flow`` surface,
     or ``None``: the refusals of the model-backend surface that its subset declaration cannot express."""
-    if (refusal := _flow_refusal(recipe, op, flow)) is not None:
+    if (refusal := _flow_refusal(treatment, op, flow)) is not None:
         return refusal
     layer, site = split_site(stage.site)
     if layer is not None:
@@ -303,7 +303,7 @@ def graph_layout_refusal(recipe: Any, stage: Any, op: Any, flow: str = "value") 
         )
     if site.endswith(LATENT_SUBHOOK):
         return f"a graph target's stage names the hooked site; `{LATENT_SUBHOOK}` is implied, not `{site}`"
-    spaces = _graph_spaces(recipe, stage, op)
+    spaces = _graph_spaces(treatment, stage, op)
     if len(spaces) > 1:
         return (
             f"nodes of spaces {sorted(spaces)} lie at `{site}`, but one latent model is attached at a hook, so its"
@@ -317,13 +317,13 @@ def graph_layout_refusal(recipe: Any, stage: Any, op: Any, flow: str = "value") 
             )
     if op.outside is not None and len(spaces) == 1:
         try:
-            _restriction_universe(recipe, stage, op, None)
+            _restriction_universe(treatment, stage, op, None)
         except MisconfigurationException as err:
             return str(err)
     return None
 
 
-def _restriction_universe(recipe: Any, stage: Any, op: Any, width: int | None) -> dict[int, tuple[int, ...] | None]:
+def _restriction_universe(treatment: Any, stage: Any, op: Any, width: int | None) -> dict[int, tuple[int, ...] | None]:
     """``layer -> member indices`` of the finite feature set a restriction acts within (block indices for a space
     of vector values).
 
@@ -332,13 +332,13 @@ def _restriction_universe(recipe: Any, stage: Any, op: Any, width: int | None) -
     from venngram.address import Term
 
     name = op.outside
-    term = recipe.book.sets()[name]
+    term = treatment.book.sets()[name]
     if not isinstance(term, Term) or term.features is None:
         raise MisconfigurationException(
             f"a restriction's universe `{name}` is one feature set of the book (naming `features`), not a composition"
             " or a unit set"
         )
-    ((space_name, space),) = _graph_spaces(recipe, stage, op).items()
+    ((space_name, space),) = _graph_spaces(treatment, stage, op).items()
     named = None if _FEATURE_IDS.match(term.features) else term.features
     if named is not None and named != space_name:
         raise MisconfigurationException(
@@ -357,7 +357,7 @@ def _restriction_universe(recipe: Any, stage: Any, op: Any, width: int | None) -
 
 
 def _restriction_specs(
-    recipe: Any,
+    treatment: Any,
     stage: Any,
     op: Any,
     width: int,
@@ -374,9 +374,9 @@ def _restriction_specs(
         )
     from venngram.errors import AddressError
 
-    graph = recipe.book.graphs[op.graph]
-    ((space_name, space),) = _graph_spaces(recipe, stage, op).items()
-    universe = _restriction_universe(recipe, stage, op, width)
+    graph = treatment.book.graphs[op.graph]
+    ((space_name, space),) = _graph_spaces(treatment, stage, op).items()
+    universe = _restriction_universe(treatment, stage, op, width)
     dose = float(op.value.dose)
     for transform in op.value.transform:
         dose = _GRAPH_TRANSFORMS[transform.name](dose, transform.params)
@@ -412,7 +412,12 @@ def _restriction_specs(
 
 
 def _graph_placements(
-    recipe: Any, stage: Any, op: Any, token_ids: Sequence[int] | None, tokenizer: Mapping[str, str] | None, where: str
+    treatment: Any,
+    stage: Any,
+    op: Any,
+    token_ids: Sequence[int] | None,
+    tokenizer: Mapping[str, str] | None,
+    where: str,
 ) -> list[tuple[int, int, int, tuple[float, ...]]]:
     """``(layer, position, index, values)`` for each of a graph's feature nodes at the stage's site, placed by its
     anchor in the destination prompt, with its value flattened and transformed."""
@@ -425,7 +430,7 @@ def _graph_placements(
 
     value = op.value
     from_graph = value.source == "graph"
-    graph = recipe.book.graphs[op.graph]
+    graph = treatment.book.graphs[op.graph]
     try:
         plan = graph.plan(
             list(token_ids),
@@ -449,7 +454,7 @@ def _graph_placements(
 
 
 def _graph_latent_specs(
-    recipe: Any,
+    treatment: Any,
     stage: Any,
     op: Any,
     width: int,
@@ -462,9 +467,9 @@ def _graph_latent_specs(
 
     A vector value of $d$ coordinates is the block of columns from ``index * d``.
     """
-    (space,) = _graph_spaces(recipe, stage, op).values()  # graph_layout_refusal admits one space per site
+    (space,) = _graph_spaces(treatment, stage, op).values()  # graph_layout_refusal admits one space per site
     by_coordinate: dict[tuple[int, int], dict[int, float]] = {}
-    for layer, position, index, values in _graph_placements(recipe, stage, op, token_ids, tokenizer, where):
+    for layer, position, index, values in _graph_placements(treatment, stage, op, token_ids, tokenizer, where):
         first = index * space.numel if space.value_shape else index
         by_coordinate.setdefault((layer, position), {}).update(zip(range(first, first + len(values)), values))
     specs = []
@@ -487,13 +492,18 @@ def _graph_latent_specs(
 
 
 def _graph_targets(
-    recipe: Any, stage: Any, op: Any, token_ids: Sequence[int] | None, tokenizer: Mapping[str, str] | None, where: str
+    treatment: Any,
+    stage: Any,
+    op: Any,
+    token_ids: Sequence[int] | None,
+    tokenizer: Mapping[str, str] | None,
+    where: str,
 ) -> list[tuple[int, int, int, float]]:
     """``(layer, position, feature, value)`` for each of a graph's feature nodes at the stage's site, placed by its
     anchor in the destination prompt, before any clean activation is added."""
     return [
         (layer, position, feature, values[0])
-        for layer, position, feature, values in _graph_placements(recipe, stage, op, token_ids, tokenizer, where)
+        for layer, position, feature, values in _graph_placements(treatment, stage, op, token_ids, tokenizer, where)
     ]
 
 
@@ -592,18 +602,18 @@ def graph_subset_overlap(
     )
 
 
-def feature_op_refusal(recipe: Any, stage: Any, op: Any) -> str | None:
+def feature_op_refusal(treatment: Any, stage: Any, op: Any) -> str | None:
     """Why ``op`` cannot become circuit-tracer feature tuples, or ``None`` when it can.
 
     Whether the backend can capture the clean activations a feature ``add`` or ``scale`` is computed from is the
-    backend's declaration, not the recipe's, so :func:`recipe_feature_interventions` and the derived support record
-    decide it.
+    backend's declaration, not the treatment's, so :func:`treatment_feature_interventions` and the derived support
+    record decide it.
     """
     if getattr(op, "graph", None) is not None:
-        return _graph_op_refusal(recipe, stage, op)
-    if target_kind(recipe, op) != "features":
+        return _graph_op_refusal(treatment, stage, op)
+    if target_kind(treatment, op) != "features":
         return "circuit-tracer's feature tuples act on a feature target only"
-    if (refusal := _flow_refusal(recipe, op, "value")) is not None:
+    if (refusal := _flow_refusal(treatment, op, "value")) is not None:
         return refusal
     if op.op not in FEATURE_TUPLE_OPS:
         return f"circuit-tracer's feature tuples express {sorted(FEATURE_TUPLE_OPS)}, not `{op.op}`"
@@ -611,7 +621,7 @@ def feature_op_refusal(recipe: Any, stage: Any, op: Any) -> str | None:
         return "circuit-tracer's feature tuples name their positions: write the stage's tokens as `{positions: [...]}`"
     if op.value is None:
         return "a feature-targeted op takes a value"
-    return member_refusal(recipe, op)
+    return member_refusal(treatment, op)
 
 
 def _unit_bounds(doses: Mapping[int, float], width: int, where: str, layer: int) -> None:
@@ -679,7 +689,7 @@ def unit_interventions(
 
     ``add``, ``scale`` and ``replace`` take a scalar or a vector in ascending selected-unit order, or a mapping
     from layer index to either. ``clamp`` bounds those coordinates in the model's unit basis; it takes bounds and
-    no dose. This direct payload does not change venngram's recipe registry, whose clamp target is a whole
+    no dose. This direct payload does not change venngram's treatment registry, whose clamp target is a whole
     activation with a basis operand. A gradient address requires ``flow="grad"`` and the backward surface.
 
     Args:
@@ -714,8 +724,8 @@ def unit_interventions(
     return payload
 
 
-def _operand(recipe: Any, name: str, width: int | None, where: str) -> torch.Tensor:
-    values, shape = recipe.operands[name].load(recipe.base_dir or ".")
+def _operand(treatment: Any, name: str, width: int | None, where: str) -> torch.Tensor:
+    values, shape = treatment.operands[name].load(treatment.base_dir or ".")
     tensor = torch.tensor(values, dtype=torch.float32).reshape(shape)
     if width is not None and tensor.shape[-1] != width:
         raise MisconfigurationException(
@@ -751,9 +761,9 @@ def _member_specs(
     }
 
 
-def _activation_spec(recipe: Any, op: Any, width: int | None, scope: PositionScope, where: str) -> InterventionSpec:
+def _activation_spec(treatment: Any, op: Any, width: int | None, scope: PositionScope, where: str) -> InterventionSpec:
     dose = op.value.dose if op.value is not None else 1.0
-    tensor = torch.tensor(dose) if op.operand is None else _operand(recipe, op.operand, width, where)
+    tensor = torch.tensor(dose) if op.operand is None else _operand(treatment, op.operand, width, where)
     fields: dict[str, Any] = {}
     if op.op == "add" and op.operand is not None:
         fields["scale_factor"] = dose
@@ -774,8 +784,8 @@ def _require_width(site_widths: Mapping[str, int], site: str, i: int, stage: Any
     return site_widths[site]
 
 
-def recipe_interventions(
-    recipe: Any,
+def treatment_interventions(
+    treatment: Any,
     *,
     site_widths: Mapping[str, int],
     tables: Mapping[str, Mapping[str, Mapping[tuple[int, int], float]]] | None = None,
@@ -788,23 +798,23 @@ def recipe_interventions(
     """Translate a supported ``venngram.treatment.Treatment`` into a backend intervention payload.
 
     With ``flow="grad"``, the payload is for ``bwd_w_intervention``: each unit- or feature-targeted op whose target set
-    addresses ``of: grad`` acts on the gradient at its site, through the same specs a value op becomes. A recipe's ops
-    are translated for one flow at a time, and an op on the other flow is refused (see :func:`op_refusal`).
+    addresses ``of: grad`` acts on the gradient at its site, through the same specs a value op becomes. A treatment's
+    ops are translated for one flow at a time, and an op on the other flow is refused (see :func:`op_refusal`).
 
     A graph-targeted op places the graph's feature nodes at the stage's site by their anchors in ``token_ids`` and
     writes them at that site's latent sub-hook, one spec per layer and position (see the module docstring).
 
     Args:
-        recipe: The recipe to translate.
-        site_widths: The width of every unit-targeted site the recipe names, keyed by the recipe's own layer-free
+        treatment: The treatment to translate.
+        site_widths: The width of every unit-targeted site the treatment names, keyed by the treatment's own layer-free
             site spelling, and of every feature- or graph-targeted one, keyed ``<site>.hook_sae_acts_post``. A width
             given for a whole-activation op's site also checks its operand's width.
         tables: Unit tables by name, each replacing the book's table of that name, for the values read ``from`` a
             table (:mod:`~interpretune.analysis.venngram.values`).
         statistics: The statistics their transforms name.
-        weights_applied: Whether the recipe's ``weights`` section (ops on parameters, which a recipe applies before any
-            stage) has been applied (:func:`~interpretune.tuning.weights.apply_recipe_weights`). A recipe with weights
-            is refused until it has, since its stages alone are a different treatment.
+        weights_applied: Whether the treatment's ``weights`` section (ops on parameters, which a treatment applies
+            before any stage) has been applied (:func:`~interpretune.tuning.weights.apply_treatment_weights`). A
+            treatment with weights is refused until it has, since its stages alone are a different treatment.
         flow: ``value`` (the default) for ``fwd_w_intervention``, or ``grad`` for ``bwd_w_intervention``.
         token_ids: The prompt's input token ids, which a graph target's anchors resolve in, and whose positions its
             specs name. A spec's positions index the padded sequence the backend runs, so pass one unpadded prompt (or
@@ -817,7 +827,7 @@ def recipe_interventions(
         form :func:`~interpretune.analysis.backends.interventions.build_intervention_dict` canonicalizes.
 
     Raises:
-        MisconfigurationException: For a recipe whose weights were not applied, anything this module cannot translate
+        MisconfigurationException: For a treatment whose weights were not applied, anything this module cannot translate
             (see :func:`op_refusal`), an unmapped token scope, a unit- or feature-targeted site whose width was not
             supplied, a unit outside its site's width, an operand whose width differs from a supplied site width, a
             value neither the book's nor the supplied tables can give, or a graph target without ``token_ids`` or with a
@@ -825,15 +835,17 @@ def recipe_interventions(
             :func:`~interpretune.analysis.venngram.support.require_supported` first for the full list at once.
     """
     if flow not in FLOWS:
-        raise MisconfigurationException(f"flow {flow!r} is not a flow; a recipe is translated for one of {list(FLOWS)}")
-    if getattr(recipe, "weights", ()) and not weights_applied:
         raise MisconfigurationException(
-            f"recipe {recipe.name!r} has a `weights` section ({len(recipe.weights)} ops on parameters), applied before "
-            "its stages: apply it first (`interpretune.tuning.weights.apply_recipe_weights`), then pass "
-            "`weights_applied=True`"
+            f"flow {flow!r} is not a flow; a treatment is translated for one of {list(FLOWS)}"
+        )
+    if getattr(treatment, "weights", ()) and not weights_applied:
+        raise MisconfigurationException(
+            f"treatment {treatment.name!r} has a `weights` section ({len(treatment.weights)} ops on parameters), "
+            "applied before its stages: apply it first (`interpretune.tuning.weights.apply_treatment_weights`), "
+            "then pass `weights_applied=True`"
         )
     payload: dict[str, list[InterventionSpec]] = {}
-    for i, stage in enumerate(recipe.stages):
+    for i, stage in enumerate(treatment.stages):
         if stage.tokens.kind not in _POSITION_SCOPES:
             raise MisconfigurationException(
                 f"stage {i} ({stage.site}): token scope `{stage.tokens.kind}` has no interpretune position scope"
@@ -843,29 +855,29 @@ def recipe_interventions(
         layer, site = split_site(stage.site)
         for j, op in enumerate(stage.ops):
             where = f"stage {i} ({stage.site}) op {j} (`{op.op}`)"
-            if (refusal := op_refusal(recipe, stage, op, flow)) is not None:
+            if (refusal := op_refusal(treatment, stage, op, flow)) is not None:
                 raise MisconfigurationException(f"{where}: {refusal}")
             if getattr(op, "graph", None) is not None:
                 hooked = f"{site}.{LATENT_SUBHOOK}"
                 width = _require_width(site_widths, hooked, i, stage)
                 write = _restriction_specs if op.outside is not None else _graph_latent_specs
-                for spec_layer, spec in write(recipe, stage, op, width, token_ids, tokenizer, where):
+                for spec_layer, spec in write(treatment, stage, op, width, token_ids, tokenizer, where):
                     payload.setdefault(f"blocks.{spec_layer}.{hooked}", []).append(spec)
                 continue
-            kind = target_kind(recipe, op)
+            kind = target_kind(treatment, op)
             if kind == "activation":
                 assert layer is not None  # op_refusal refuses a layer-free whole-activation op
-                specs = {layer: _activation_spec(recipe, op, site_widths.get(site), scope, where)}
+                specs = {layer: _activation_spec(treatment, op, site_widths.get(site), scope, where)}
                 hooked = site
             else:
                 hooked = f"{site}.{LATENT_SUBHOOK}" if kind == "features" else site
                 width = _require_width(site_widths, hooked, i, stage)
-                values = member_values(recipe, op, tables=tables, statistics=statistics, where=where)
+                values = member_values(treatment, op, tables=tables, statistics=statistics, where=where)
                 specs = _member_specs(op, values, width, scope, where)
             for spec_layer, spec in specs.items():
                 if scope == PositionScope.POSITIONS:
-                    # A recipe's operand is shared over its token set. Raw hook payloads instead carry one operand
-                    # row per position; stacking explicitly preserves the recipe's broadcast semantics.
+                    # A treatment's operand is shared over its token set. Raw hook payloads instead carry one operand
+                    # row per position; stacking explicitly preserves the treatment's broadcast semantics.
                     positions = tuple(stage.tokens.positions)
                     spec = spec._replace(
                         positions=positions,
@@ -902,8 +914,8 @@ def _relative_op_refusal(op: Any, support: FeatureTargetSupport, clean_activatio
     return None
 
 
-def recipe_feature_interventions(
-    recipe: Any,
+def treatment_feature_interventions(
+    treatment: Any,
     *,
     support: FeatureTargetSupport,
     clean_activations: Any | None = None,
@@ -912,12 +924,12 @@ def recipe_feature_interventions(
     token_ids: Sequence[int] | None = None,
     tokenizer: Mapping[str, str] | None = None,
 ) -> list[tuple[int, int, int, float]]:
-    """Translate a recipe's feature ``replace``, ``add`` and ``scale`` ops, and its graph-targeted ``replace`` and
-    ``add`` ops, into circuit-tracer's feature intervention tuples.
+    """Translate a treatment's feature ``replace``, ``add`` and ``scale`` ops, and its graph-targeted ``replace``
+    and ``add`` ops, into circuit-tracer's feature intervention tuples.
 
     A tuple sets a feature's value. ``replace`` sets the op's value $d$; ``add`` and ``scale`` set $a + d$ and
     $a \\cdot d$, where $a$ is the feature's clean activation at that layer and position, read from
-    ``clean_activations``. The clean activation is the one the unintervened prompt produces, so where a recipe also
+    ``clean_activations``. The clean activation is the one the unintervened prompt produces, so where a treatment also
     intervenes at an earlier layer, an ``add`` is relative to the clean value rather than to the value the earlier
     intervention propagates to (the model-backend surface's ``add`` at the latent sub-hook is relative to the latter).
 
@@ -926,7 +938,7 @@ def recipe_feature_interventions(
     coordinate), and its value $d$ is the node's column, less its baseline column when the op names one.
 
     Args:
-        recipe: The recipe to translate; every op must be one :func:`feature_op_refusal` admits.
+        treatment: The treatment to translate; every op must be one :func:`feature_op_refusal` admits.
         support: The ``features`` target's detail in the analysis backend's intervention record. The tuples carry
             computed values, so it must honour ``constant``, and an ``add`` or ``scale`` needs it to declare
             ``captures_clean_activations``.
@@ -942,7 +954,7 @@ def recipe_feature_interventions(
             graph's source pins.
 
     Returns:
-        ``(layer, position, feature_idx, value)`` tuples, in recipe order, for
+        ``(layer, position, feature_idx, value)`` tuples, in treatment order, for
         ``replacement_model.feature_intervention``.
 
     Raises:
@@ -952,18 +964,18 @@ def recipe_feature_interventions(
             target without ``token_ids`` or with a node its anchor does not place, naming the stage and op.
     """
     if (why := support.refusal({"value_source": "constant", "value": 0.0})) is not None:
-        raise MisconfigurationException(f"this backend cannot take a recipe's computed values: {why}")
+        raise MisconfigurationException(f"this backend cannot take a treatment's computed values: {why}")
     interventions: list[tuple[int, int, int, float]] = []
-    for i, stage in enumerate(recipe.stages):
+    for i, stage in enumerate(treatment.stages):
         for j, op in enumerate(stage.ops):
             where = f"stage {i} ({stage.site}) op {j} (`{op.op}`)"
-            refusal = feature_op_refusal(recipe, stage, op) or _relative_op_refusal(op, support, clean_activations)
+            refusal = feature_op_refusal(treatment, stage, op) or _relative_op_refusal(op, support, clean_activations)
             if refusal is not None:
                 raise MisconfigurationException(f"{where}: {refusal}")
             if getattr(op, "graph", None) is not None:
-                targets = _graph_targets(recipe, stage, op, token_ids, tokenizer, where)
+                targets = _graph_targets(treatment, stage, op, token_ids, tokenizer, where)
             else:
-                values = member_values(recipe, op, tables=tables, statistics=statistics, where=where)
+                values = member_values(treatment, op, tables=tables, statistics=statistics, where=where)
                 positions = (op.tokens or stage.tokens).positions
                 targets = [
                     (layer, position, feature, value)

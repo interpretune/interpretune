@@ -49,9 +49,9 @@ addresses and roles are the same for both targets ([parameter targets](#paramete
 - `apply_weight_patch(module, patch)` applies a venngram weight patch (`kind: weight_patch`: a low-rank, sparse or dense
   delta, `add` or `replace`) to the one tensor its `target` addresses, after checking that the tensor hashes to the
   patch's `base_sha256`, so a patch never lands on a base it was not made for.
-- `apply_recipe_weights(module, recipe)` applies a recipe's `weights` section (venngram recipe schema 3): `scale`,
+- `apply_treatment_weights(module, treatment)` applies a treatment's `weights` section (venngram treatment schema 3): `scale`,
   `add` and `replace` on a tensor or on its units, and `reject` and `project` of a direction on its output side. A
-  recipe applies its weights before its stages, so `recipe_interventions` refuses a recipe with weights until they have
+  treatment applies its weights before its stages, so `treatment_interventions` refuses a treatment with weights until they have
   been applied (`weights_applied=True`).
 - `attach_unit_adapter(module, target, units, name=...)` tunes only some units of a tensor: a trainable delta over
   the selected units' slices along the tensor's unit axis, $W = W_0 + \Delta$, zero at first. Its tensor takes the
@@ -93,7 +93,7 @@ addresses and roles are the same for both targets ([parameter targets](#paramete
   be tuned at a few blocks only. Each tensor's latent axis is found by its length; a featurizer as wide as its site
   names the tensors to adapt and their axes in `axes`
   ([#868](https://github.com/interpretune/interpretune/issues/868)).
-- `weight_form(module, recipe)` materializes a per-neuron recipe (unit `scale` and `add` at `mlp.out`'s input, at
+- `weight_form(module, treatment)` materializes a per-neuron treatment (unit `scale` and `add` at `mlp.out`'s input, at
   token scope `all`) or an output rejection (a whole-activation `reject` or `project` at `mlp.out`'s output) as the
   weight edits it equals, below, and `check_weight_equivalence` compares the two forms of an
   edit on a batch.
@@ -128,19 +128,19 @@ and bias alike; a span of several vectors takes the projector $V V^{+}$ in place
 no weight form, and a general low-rank or dense patch needs a parameter target.
 venngram's parameter op vectors state these equivalences, and interpretune's edits are tested against them.
 
-The `weight_equivalence_check` analysis op checks the equivalence on a model, batch by batch: it applies a recipe's
-weight form and runs the forward, takes the form back, then runs the recipe's activation form through the model
+The `weight_equivalence_check` analysis op checks the equivalence on a model, batch by batch: it applies a treatment's
+weight form and runs the forward, takes the form back, then runs the treatment's activation form through the model
 backend's own intervention path (`fwd_w_intervention`), and records the greatest absolute logit difference
-(`we_max_abs_diff`), the greatest logit magnitude (`we_max_abs`) and the verdict (`we_equivalent`). A recipe with no
+(`we_max_abs_diff`), the greatest logit magnitude (`we_max_abs`) and the verdict (`we_equivalent`). A treatment with no
 exact weight form is refused with the reason before any forward runs. Unit ops need the unit axis of `mlp.out`'s weight
 (an output span needs only its output side), so the weight form resolves through the module's view when that view places
 units, else through venngram's registry map for the model the module carries, and a model whose map records no `layout`
-is refused where the recipe has unit ops. A `TransformerBridge` renames the modules of the model it wraps but keeps
+is refused where the treatment has unit ops. A `TransformerBridge` renames the modules of the model it wraps but keeps
 the modules themselves, so its view resolves the wrapped model's map through them: each tensor takes the layer,
 component and unit axis of the same tensor in the wrapped model, and the op runs on a TransformerLens composition as on
 the others ([#1055](https://github.com/interpretune/interpretune/issues/1055)). An nnsight composition registers the
 model's own modules and is described by its map directly. The model-backend conformance suite runs the same comparison for a per-neuron
-recipe on every target whose view places units, and for an output rejection on every target whose view resolves
+treatment on every target whose view places units, and for an output rejection on every target whose view resolves
 `mlp.out`, each together with a check that taking the weight form back restores the base logits exactly.
 
 ## Surfaces
@@ -152,7 +152,7 @@ kind:
 | Provider | Targets | Object acted on | Entry op | Executed by | Record |
 |---|---|---|---|---|---|
 | Model backend | `activation`, `units`, `features` | an activation at any vocabulary point (residual stream, attention, MLP, head-shaped), a set of its units, or a latent model's features at its sub-hook | `model_fwd_intervention` | `ModelBackend.fwd_w_intervention`, identical math on TransformerLens and NNsight | `InterventionSupport` (ops, targets, position scopes, value sources, bases, `of`) |
-| Model backend, backward pass | `activation`, `units`, `features` (in a recipe, targets addressed `of: grad`) | the gradient with respect to an activation (or a latent model's features) at a hook point | `model_bwd_intervention` | `bwd_w_intervention` (`SupportsGradientIntervention`), through the same op executor as the forward pass: TransformerLens backward hooks, NNsight's `.grad` | `InterventionSupport` with `of: [value, grad]` |
+| Model backend, backward pass | `activation`, `units`, `features` (in a treatment, targets addressed `of: grad`) | the gradient with respect to an activation (or a latent model's features) at a hook point | `model_bwd_intervention` | `bwd_w_intervention` (`SupportsGradientIntervention`), through the same op executor as the forward pass: TransformerLens backward hooks, NNsight's `.grad` | `InterventionSupport` with `of: [value, grad]` |
 | Analysis backend (e.g. circuit-tracer) | `features` | a replacement model's transcoder feature activations, as `(layer, position, feature_id) -> value` tuples | `feature_intervention_forward` | `ReplacementModel.feature_intervention` through `CircuitTracerAnalysisBackend` | `InterventionSupport` whose `features` target carries a `FeatureTargetSupport` (value sources, constrainable layers, returned activations, freezable norms) |
 
 **Capabilities say what a component provides; support records say how.** A capability member names a surface and
@@ -202,12 +202,12 @@ record says whether it honours it. An unstated or unhonoured basis is refused ra
   refuses, through its `features` target's `FeatureTargetSupport`, a value source it does not honour, a constant
   source without a value, a layer constraint or an activation return it cannot provide.
 
-- `interpretune.analysis.venngram` applies a [venngram](https://github.com/speediedan/venngram) recipe on either
+- `interpretune.analysis.venngram` applies a [venngram](https://github.com/speediedan/venngram) treatment on either
   surface above, since venngram addresses each level of abstraction a surface acts on:
-  - **Model backend:** `recipe_interventions` turns a recipe's treatments (ordered ops at a site, on the whole
+  - **Model backend:** `treatment_interventions` turns a treatment's stages (ordered ops at a site, on the whole
     activation, on a set's units, or on a latent model's features at its `hook_sae_acts_post` sub-hook) into
     `InterventionSpec`s carrying the same ops.
-  - **Analysis backend:** `recipe_feature_interventions` turns a recipe's feature ops into the surface's canonical
+  - **Analysis backend:** `treatment_feature_interventions` turns a treatment's feature ops into the surface's canonical
     `(layer, position, feature_idx, value)` tuples, which any component providing `Capability.INTERVENTION`
     on the `features` target takes (circuit-tracer's replacement model today). The values are computed by Interpretune
     and passed as constants, so a backend must honour the `constant` value source. A tuple sets a feature's value, so a
@@ -216,7 +216,7 @@ record says whether it honours it. An unstated or unhonoured basis is refused ra
     passes it as `clean_activations`.
   - **Graph subsets, on the analysis backend:** an op that targets a venngram graph subset (`target: {graph: <name>}`,
     a pruned piece of an attribution graph as a `graph_subset` document) applies the reasoning it describes in
-    another prompt. `recipe_feature_interventions(..., token_ids=, tokenizer=)` places each transcoder or CLT node at
+    another prompt. `treatment_feature_interventions(..., token_ids=, tokenizer=)` places each transcoder or CLT node at
     the stage's site by its anchor in the destination prompt (an absolute position, an offset from the end, a
     token-matched span, or every position), refusing the whole plan if any node does not resolve or two land on one
     coordinate. `replace` sets the node's column, or its delta from a baseline column; `add` sets the feature's clean
@@ -234,7 +234,7 @@ record says whether it honours it. An unstated or unhonoured basis is refused ra
     graph selects, with their activations there, the fraction it selects, and, given the graph's per-feature influence
     scores, the share of its influence the matched features carry.
   - **Graph subsets, on the model backend:** the same document applies where its space is the latent model attached at
-    the stage's site. `recipe_interventions(..., token_ids=, tokenizer=)` places the nodes by the same anchors and
+    the stage's site. `treatment_interventions(..., token_ids=, tokenizer=)` places the nodes by the same anchors and
     writes them at that site's `hook_sae_acts_post` sub-hook, one `InterventionSpec` per layer and position that acts
     on that position's features alone (explicit `positions` and `unit_indices`), so every other feature and position
     is untouched. `replace` sets the node's value; `add` adds it to the activation the sub-hook sees, with no clean
@@ -245,10 +245,10 @@ record says whether it honours it. An unstated or unhonoured basis is refused ra
     of a finite feature set of the book at every prompt position, except the coordinates the graph places, again one
     spec per layer and position; the universe names the graph's space with explicit layers, and lists its features or
     names the whole space (the latent model's width). Composed with a `replace` on the same graph, the sub-hook carries
-    the subset alone. `venngram_subsets` declares what this path applies, and `check_recipe` checks graph ops against
+    the subset alone. `venngram_subsets` declares what this path applies, and `check_treatment` checks graph ops against
     it.
 
-  What each recipe op is honoured as, per surface and target:
+  What each treatment op is honoured as, per surface and target:
 
   | Op | Model backend: whole activation | Model backend: units, or features at the latent sub-hook | Analysis backend: features, at explicit positions |
   |---|---|---|---|
@@ -257,14 +257,14 @@ record says whether it honours it. An unstated or unhonoured basis is refused ra
   | `scale` | the dose, as a multiplier | the dose per member, ones elsewhere | $a \cdot d$, for the clean activation $a$ |
   | `project`, `reject`, `patch`, `clamp` | the operand (a vector, or a pair for `patch`) | refused | refused |
 
-  The two `add` columns differ only where a recipe also intervenes upstream of the feature: the model backend adds to
+  The two `add` columns differ only where a treatment also intervenes upstream of the feature: the model backend adds to
   the activation the earlier intervention produces, while the analysis backend's value is fixed from the clean pass.
 
   A value is a dose, a table of doses, or a column of evidence the caller supplies, through venngram's transforms;
   Interpretune evaluates the transforms on a unit or feature target's members, checked against venngram's conformance
   vectors, and the `interpretune.analysis.venngram.values` module states what each one means. A statistic a transform
   names is supplied by the caller as one value, a value per layer, or a value per member.
-  `venngram_support()` derives what Interpretune honours of a recipe from the backend's own records, and `check_recipe`
+  `venngram_support()` derives what Interpretune honours of a treatment from the backend's own records, and `check_treatment`
   / `require_supported` (with `analysis_backend=True` for the analysis-backend surface) refuse, before anything runs,
   whatever that record cannot express. `export_book` goes the other way, writing an intervention payload as a venngram
   book carrying it as a treatment, and `support_mapping` publishes the derived declaration as a `support_record`, so
@@ -299,12 +299,12 @@ such as `blocks.0.hook_in` with the `project` op.
 The two surfaces above say what a backend can do to an activation or to a latent model's features. A **unit-set
 intervention** says which units it does it to: a set of neurons (or of a latent model's features) named once by a
 venngram address, composed with other sets by set algebra, and acted on by a treatment's ops. Nothing in it is specific
-to an architecture or to where a set came from: an address names a site and the units at it, and the same recipe runs
+to an architecture or to where a set came from: an address names a site and the units at it, and the same treatment runs
 on every backend whose support record honours it.
 
 ### Direct unit payloads
 
-`unit_interventions` builds a payload for `it.model_fwd_intervention` (its `interventions` input), without a recipe:
+`unit_interventions` builds a payload for `it.model_fwd_intervention` (its `interventions` input), without a treatment:
 
 ```python
 from interpretune.analysis.venngram import unit_interventions
@@ -341,15 +341,15 @@ For normalized doses, `normalized_unit_doses` computes $d_u m / \lVert W_u \rVer
 residual norm and $W_u$ is the down-projection column for unit $u$. Supply the stored weight and its measured
 `unit_dim` (1 for `nn.Linear`, 0 for GPT-2 `Conv1D`), plus the selected units and reference median. The helper
 refuses zero column norms and nonfinite inputs; it never guesses the weight layout from its shape. Its output is a
-`value` for the direct payload, or a per-unit dose table in a recipe.
+`value` for the direct payload, or a per-unit dose table in a treatment.
 
-`export_book` writes selected `add`, `scale` and `replace` specs as unit-targeted recipe ops, including zero-valued
-replacements. A selected clamp is refused on export: venngram's recipe registry currently declares `clamp` on a whole
+`export_book` writes selected `add`, `scale` and `replace` specs as unit-targeted treatment ops, including zero-valued
+replacements. A selected clamp is refused on export: venngram's treatment registry currently declares `clamp` on a whole
 activation with a vector or subspace operand, so it cannot represent this direct payload's selected unit basis.
 
 ### Naming and composing a set
 
-A recipe is a treatment in an address book: the book names its sets, and its `treatments` section holds the
+A treatment lives in an address book: the book names its sets, and its `treatments` section holds the
 treatments over them (venngram's `Treatment`; the standalone `kind: recipe` document is retired). A set is a term (a
 site, the layers it spans and the units at each) or a composition of other sets by reference: `@a & @b`
 (intersection), `@a | @b` (union) and `@a - @b` (difference). venngram resolves a composition over `(layer, unit)`
@@ -377,7 +377,7 @@ treatments:
           - {op: scale, target: {set: only_a}, value: {doses: {12: {1: 0.0, 2: 2.0}}}}
 ```
 
-`load_recipe` reads the treatment by name (`treatment="steer-the-shared-units"`), and a book with one treatment needs
+`load_treatment` reads the treatment by name (`treatment="steer-the-shared-units"`), and a book with one treatment needs
 none.
 
 A unit target's stage names the layer-free site, since the set carries its own layers. The units are explicit indices,
@@ -386,8 +386,8 @@ know exactly which units it doses.
 
 ### How a treatment's ops reach the native modes
 
-`recipe_interventions` translates each unit-targeted op into one `InterventionSpec` per layer the target spans, keyed
-`blocks.<layer>.<site>` and appended in recipe order, so the model backend folds the ops in the order venngram gives
+`treatment_interventions` translates each unit-targeted op into one `InterventionSpec` per layer the target spans, keyed
+`blocks.<layer>.<site>` and appended in treatment order, so the model backend folds the ops in the order venngram gives
 them:
 
 | Op | Spec | Units the value names | Every other unit |
@@ -398,16 +398,16 @@ them:
 
 The specs use the shared executors that `fwd_w_intervention` applies on TransformerLens and NNsight. A replacement
 selects its coordinates before execution, so it leaves every other unit untouched. The caller supplies each site's width
-(`site_widths`) from the model's configuration, since the width is a fact of the checkpoint the recipe pins, and a
+(`site_widths`) from the model's configuration, since the width is a fact of the checkpoint the treatment pins, and a
 unit at or past it is refused rather than dropped. A feature set takes the same path one level down, at the latent
 sub-hook (`blocks.<layer>.<site>.hook_sae_acts_post`), or becomes circuit-tracer's feature tuples on the analysis
-backend (`recipe_feature_interventions`), as the [table above](#current-surfaces) describes.
+backend (`treatment_feature_interventions`), as the [table above](#current-surfaces) describes.
 
 A value is a `dose` (every member takes it), a `doses` table, or a column of a unit table (`from: {table, column}`),
 through venngram's transforms. The table is the book's own (its `tables` section, venngram's `UnitTable`, carrying the
 values a finder measured and their provenance), read for the stack the target sits in, so a book that carries its
 tables needs nothing more from the caller. A caller can still pass `tables={name: {column: {(layer, unit): value}}}` to
-`recipe_interventions`, which replaces the book's table of that name. On a composed target, as on a single set, a `dose`
+`treatment_interventions`, which replaces the book's table of that name. On a composed target, as on a single set, a `dose`
 doses every member of the composition, a `doses` table only the members it lists, and a table-sourced value reads its
 column for every member: a `doses` entry or table row for a unit outside the composition (unit 4 in `only_a` above)
 doses nothing, and a member the column has no row for is refused.
@@ -415,20 +415,20 @@ doses nothing, and a member the column has no row for is refused.
 ### What bounds what runs
 
 `venngram_support()` derives what Interpretune honours from the backend's own records, and a composed unit set is a
-`units` target there like any other. `check_recipe` and `require_supported` list every refusal before anything runs,
-and `recipe_interventions` refuses again what it cannot translate, so a caller that skipped the check still cannot get
+`units` target there like any other. `check_treatment` and `require_supported` list every refusal before anything runs,
+and `treatment_interventions` refuses again what it cannot translate, so a caller that skipped the check still cannot get
 a silently narrowed treatment. The refusals a unit-set treatment can meet:
 
 | Refused | By |
 |---|---|
 | a reference to a set no set or import defines, or references that form a cycle | venngram, reading the book |
-| a composition that names no units (`@a - @a`) | venngram, reading the recipe |
-| a slice of units where explicit units are required | venngram for a composition, reading the recipe; `recipe_interventions` for a single set |
-| a unit-targeted recipe op other than `add`, `scale` and `replace` | venngram's op registry or `op_refusal` |
+| a composition that names no units (`@a - @a`) | venngram, reading the treatment |
+| a slice of units where explicit units are required | venngram for a composition, reading the treatment; `treatment_interventions` for a single set |
+| a unit-targeted treatment op other than `add`, `scale` and `replace` | venngram's op registry or `op_refusal` |
 | an operand on a unit-targeted op (it takes a value) | `op_refusal` |
-| a site with no supplied width, or a unit at or past it | `recipe_interventions` |
-| a table-sourced value whose column has no row for one of the target's members | venngram for the book's tables, reading the book; `recipe_interventions` for a table the caller supplies |
-| a value reading a table neither the book nor the caller supplies | `recipe_interventions` |
+| a site with no supplied width, or a unit at or past it | `treatment_interventions` |
+| a table-sourced value whose column has no row for one of the target's members | venngram for the book's tables, reading the book; `treatment_interventions` for a table the caller supplies |
+| a value reading a table neither the book nor the caller supplies | `treatment_interventions` |
 | a target addressing the gradient (`of: grad`), composed or not, in a translation for values | `op_refusal` |
 
 `add` and `scale` use dense vectors with their identity values elsewhere; `replace` uses a selected-coordinate spec.
@@ -540,8 +540,8 @@ in declaration order, as on the forward pass.
   terms with `&`, `|`, `-` and `@<set>` references (`grad_capture_sets` supplies the book's sets). An address read for
   gradients must say `of: grad`. A payload key may be an address too, as on the forward surface, and must say
   `of: grad` for the same reason.
-- **Recipes**: `recipe_interventions(recipe, ..., flow="grad")` translates a recipe's ops on `of: grad` targets into
-  the same specs a value op becomes, for this op; the default `flow="value"` translates its value ops. A recipe's ops
+- **Treatments**: `treatment_interventions(treatment, ..., flow="grad")` translates a treatment's ops on `of: grad` targets into
+  the same specs a value op becomes, for this op; the default `flow="value"` translates its value ops. A treatment's ops
   are translated for one flow at a time, and an op on the other flow is refused.
 
 ### Example
@@ -688,8 +688,8 @@ cfg = AnalysisCfg(
 
 A venngram treatment whose stages act on gradients (`of: grad`) declares the readout they are gradients of, as a
 weighted sum of terms, each a registered reduction of the activations a book set addresses at a token scope; a stage
-may declare its own in place of the treatment's. `recipe_readout` (`interpretune.analysis.venngram`) executes that
-declaration as a `Readout`, which goes beside the payload `recipe_interventions(..., flow="grad")` translates:
+may declare its own in place of the treatment's. `treatment_readout` (`interpretune.analysis.venngram`) executes that
+declaration as a `Readout`, which goes beside the payload `treatment_interventions(..., flow="grad")` translates:
 
 ```yaml
 readout:                                              # a logit difference plus a block-8 projection
@@ -700,10 +700,10 @@ readout:                                              # a logit difference plus 
 ```
 
 ```python
-from interpretune.analysis.venngram import recipe_interventions, recipe_readout
+from interpretune.analysis.venngram import treatment_interventions, treatment_readout
 
-payload = recipe_interventions(recipe, site_widths=widths, flow="grad")
-readout = recipe_readout(recipe, n_layers=model.cfg.n_layers)  # None: the recipe predates readouts; the default applies
+payload = treatment_interventions(treatment, site_widths=widths, flow="grad")
+readout = treatment_readout(treatment, n_layers=model.cfg.n_layers)  # None: the treatment predates readouts; the default applies
 cfg = AnalysisCfg(target_op=it.model_bwd_intervention, run_inputs={"interventions": payload, "readout": readout})
 ```
 
@@ -717,7 +717,7 @@ cfg = AnalysisCfg(target_op=it.model_bwd_intervention, run_inputs={"intervention
   their order) and `norm`, each summed over the term's tokens; the readout is the weighted sum of the terms, summed over
   the batch's rows, as the default readout is. The executors are checked against venngram's conformance vectors, and
   `register_readout_executor` adds one for a reduction registered in venngram only if it passes them. The support record
-  declares the reductions executed here (`readouts`), so `check_recipe` refuses a treatment using any other.
+  declares the reductions executed here (`readouts`), so `check_treatment` refuses a treatment using any other.
 - **One scalar per backward pass.** Gradient stages declaring different readouts are refused rather than applied under
   one of them; apply the stages that share a readout together.
 
@@ -755,7 +755,7 @@ registers another op with venngram's `register_op` and its executor with `regist
 `fn(region, operand, spec)` returns the edited region; a hub op collection can carry one as a tensor op (see
 [publishing an op collection](hub_op_collection_authoring.md)).
 
-`model_fwd_intervention` dispatches the op the payload names through that registry, so a recipe or payload naming any
+`model_fwd_intervention` dispatches the op the payload names through that registry, so a treatment or payload naming any
 registered op (core, user or hub) is applied, or refused where the backend's record does not declare it. The `patch` op (the
 J-space write) takes exactly two direction vectors stacked on a leading axis and swaps the activation's
 coordinates along that pair, leaving the component orthogonal to the pair untouched. Mechanically it is
@@ -825,7 +825,7 @@ The registered analysis ops (all callable as `it.<name>(...)`):
 - `intervention_first_order_check`: checks an applied intervention against its first-order prediction per basis.
   The prediction is the linearization attribution patching uses to estimate an activation patch without applying it;
   this op applies the intervention and compares the measured change with that estimate.
-- `weight_equivalence_check`: checks that a per-neuron recipe's or an output rejection's weight form gives the same logits as its activation
+- `weight_equivalence_check`: checks that a per-neuron treatment's or an output rejection's weight form gives the same logits as its activation
   form through the model backend ([parameter targets](#parameter-targets)).
 - `compute_attribution_graph` (`ct_graph`), `graph_node_influence` (`ct_node_influence`),
   `extract_top_features` (`ct_top_features`), `feature_intervention_forward` (`ct_feature_intervention`),
@@ -982,7 +982,7 @@ position axis cannot be mistaken for a basis axis. Position counts, operand shap
 any position is changed. The same payload can edit gradients through `model_bwd_intervention` on a backend that
 declares that flow. A backend without `positions` in its support record refuses the payload.
 
-Venngram recipes with `tokens: {positions: [...]}` translate to this scope. A recipe's operand is shared over its
+Venngram treatments with `tokens: {positions: [...]}` translate to this scope. A treatment's operand is shared over its
 token set, so its translator repeats the operand rows explicitly; different operands can be expressed as separate
 stages. A raw hook payload can carry different rows in one spec. The op shorthand names the indices through
 `intervention_positions` alongside `intervention_position_scope`.
