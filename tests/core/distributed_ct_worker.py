@@ -25,6 +25,8 @@ import nnsight
 import torch
 from torch import nn
 
+from tests.core.circuit_tracer_toy import widen_scalars
+
 
 class Holder(nn.Module):
     """The part of an nnsight circuit-tracer module the placement reads: the registered Hugging Face module and the
@@ -42,15 +44,6 @@ class Holder(nn.Module):
 
     def meta_load_target(self) -> nn.Module:
         return self.hf_model
-
-
-def widen_scalars(model) -> None:
-    """FSDP2 cannot shard a 0-d parameter, and the toy's JumpReLU threshold is one; trained transcoders carry a
-    per-feature threshold, so widen it to one dimension (the same function, by broadcasting)."""
-    for module in model._module.modules():
-        for name, param in list(module.named_parameters(recurse=False)):
-            if param.dim() == 0:
-                setattr(module, name, nn.Parameter(param.detach().reshape(1).clone()))
 
 
 def toy_meta_build(rank0: bool):

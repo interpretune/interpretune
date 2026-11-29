@@ -24,7 +24,7 @@ class BaseModelBackendStandIn:
         self.latent_model_support = LatentModelSupport()
 
 
-def tiny_gemma2_replacement_model(n_layers: int = 3, seed: int = 670):
+def tiny_gemma2_replacement_model(n_layers: int = 3, seed: int = 670, vocab_size: int = 16):
     """An ``n_layers``-deep, 8-wide Gemma 2 replacement model; builds and runs on CPU in seconds."""
     from transformers import Gemma2Config
 
@@ -36,7 +36,7 @@ def tiny_gemma2_replacement_model(n_layers: int = 3, seed: int = 670):
         num_attention_heads=2,
         num_key_value_heads=2,
         head_dim=4,
-        vocab_size=16,
+        vocab_size=vocab_size,
         query_pre_attn_scalar=4,
         final_logit_softcapping=None,
         torch_dtype="float32",
@@ -104,6 +104,15 @@ def _tiny_replacement_model(cfg, n_layers: int, seed: int):
         torch.nn.init.uniform_(transcoder.activation_function.threshold, a=0, b=1)
     assert isinstance(model, NNSightReplacementModel)
     return model
+
+
+def widen_scalars(model) -> None:
+    """FSDP2 cannot shard a 0-d parameter, and the toy's JumpReLU threshold is one; trained transcoders carry a
+    per-feature threshold, so widen it to one dimension (the same function, by broadcasting)."""
+    for module in model._module.modules():
+        for name, param in list(module.named_parameters(recurse=False)):
+            if param.dim() == 0:
+                setattr(module, name, torch.nn.Parameter(param.detach().reshape(1).clone()))
 
 
 @contextmanager
@@ -196,3 +205,90 @@ def tiny_gemma2_tl_twin(nnsight_model):
         config._name_or_path, hf_model=hf_model, tokenizer=nnsight_model.tokenizer, device="cpu", dtype=torch.float32
     )
     return TransformerLensReplacementModel.from_bridge(bridge, copy.deepcopy(nnsight_model.transcoders._module))
+
+
+# The session's prompts are text, so the toy's vocabulary is its tokenizer's (gpt2's 50257 ids), padded to a size every
+# tested rank count divides: placement `tp` splits the embedding and the LM head over the vocabulary.
+TOY_SESSION_VOCAB = 50260
+TOY_SESSION_PROMPTS = ("The cat sat on the mat", "Paris is the capital of", "one two three four five", "I like green")
+TOY_SESSION_MODEL = "openai-community/gpt2"  # the tokenizer `_tiny_replacement_model` loads; warmed for offline CI
+
+
+def _first_row(rows):
+    return rows[0]  # circuit-tracer attributes one prompt per call, so every batch is one encoded prompt
+
+
+def _toy_prompt_datamodule_cls():
+    from torch.utils.data import DataLoader
+
+    from interpretune.harness.sessions import ExperimentDataModule
+
+    class ToyPromptDataModule(ExperimentDataModule):
+        """A datamodule whose test loader serves ``TOY_SESSION_PROMPTS``, one encoded prompt per batch."""
+
+        def test_dataloader(self):
+            assert self.tokenizer is not None, "the session configures the datamodule's tokenizer before analysis"
+            encoded = [self.tokenizer(prompt, return_tensors="pt") for prompt in TOY_SESSION_PROMPTS]
+            return DataLoader(encoded, batch_size=1, collate_fn=_first_row)
+
+    return ToyPromptDataModule
+
+
+@contextmanager
+def toy_replacement_model_loading(seed: int = 670) -> Iterator[None]:
+    """Serve the toy session's replacement model where the circuit-tracer adapter would load one from the Hub.
+
+    Only the toy's own model name is served: a session naming any other model is refused, so a test cannot run on a
+    stand-in for a model it did not ask for.
+    """
+    from unittest.mock import patch
+
+    from interpretune.adapters.circuit_tracer import adapter
+
+    def from_pretrained(model_name, transcoder_set, **kwargs):
+        if model_name != TOY_SESSION_MODEL or transcoder_set != "toy":
+            raise AssertionError(f"the toy session serves only its own model, not {model_name!r} / {transcoder_set!r}")
+        model = tiny_gemma2_replacement_model(seed=seed, vocab_size=TOY_SESSION_VOCAB)
+        widen_scalars(model)  # placement 'ddp' shards the transcoders with FSDP2
+        return model
+
+    with patch.object(adapter.ReplacementModel, "from_pretrained", side_effect=from_pretrained):
+        yield
+
+
+def toy_circuit_tracer_session():
+    """An ``ITSession`` of the circuit-tracer composition over nnsight on the tiny Gemma 2, built through the
+    public session assembly with a datamodule of a few prompts. Its model loads at ``it_init``, under
+    :func:`toy_replacement_model_loading`.
+
+    ``tune_base`` registers the base model, which placement ``tp`` splits.
+    """
+    from interpretune.config.datamodule import ITDataModuleConfig
+    from interpretune.config.loading import load_session_cfg
+    from interpretune.harness.sessions import HubModelSpec, build_session_body
+    from interpretune.session import ITSession
+
+    spec = HubModelSpec(
+        family="toy",
+        variant="gemma2",
+        model_name=TOY_SESSION_MODEL,
+        transcoder_set="toy",
+        neuronpedia_model="",
+        neuronpedia_set="",
+        use_chat_template=False,
+        composition=("core", "nnsight", "circuit_tracer"),
+        module_cls="interpretune.adapters.circuit_tracer.adapter.CircuitTracerModule",
+        circuit_tracer_overrides={
+            "tune_base": True,
+            "dtype": "float32",
+            "max_n_logits": 3,
+            "batch_size": 8,
+            "verbose": False,
+            "save_graphs": False,
+        },
+    )
+    session_cfg = load_session_cfg(build_session_body(spec, force_device="cpu"))
+    session_cfg.datamodule = _toy_prompt_datamodule_cls()(
+        ITDataModuleConfig(model_name_or_path=TOY_SESSION_MODEL, eval_batch_size=1)
+    )
+    return ITSession(session_cfg)

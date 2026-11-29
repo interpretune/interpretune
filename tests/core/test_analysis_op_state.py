@@ -285,6 +285,32 @@ class TestBehavioralTraits:
         op = DISPATCHER.get_op("logit_diffs_attr_grad")
         assert op.requires_grad and op.uses_default_hooks
 
+    @pytest.mark.parametrize("op_name", ["compute_attribution_graph", "head_loadings", "head_conductance"])
+    def test_circuit_tracer_gradient_ops_declare_requires_grad(self, op_name):
+        """Each runs backward passes through the replacement model, which the analysis loop's default no-grad mode
+        forbids: without the trait, the op fails on its first batch in the runner, and only there."""
+        from interpretune.analysis.ops.dispatcher import DISPATCHER
+
+        assert DISPATCHER.get_op(op_name).requires_grad is True
+
+    def test_requiring_the_gradients_capability_implies_requires_grad(self):
+        from interpretune.analysis.ops.dispatcher import DISPATCHER
+
+        DISPATCHER.load_definitions()
+        needing = [n for n, d in DISPATCHER._op_definitions.items() if "gradients" in (d.required_capabilities or [])]
+        assert needing, "no bundled op requires the gradients capability, so this would check nothing"
+        assert all(DISPATCHER._op_definitions[n].requires_grad for n in needing), needing
+
+    @pytest.mark.parametrize("composite", ["attribution_from_concept", "intervention_from_concept"])
+    def test_a_composite_with_a_gradient_member_runs_with_grad(self, composite):
+        """The loop sets grad mode once per run from the composite, so the composite needs it when any member does,
+        whether or not it declares the trait itself (these do not)."""
+        from interpretune.analysis.ops.dispatcher import DISPATCHER
+
+        DISPATCHER.load_definitions()
+        assert not DISPATCHER._op_definitions[composite].requires_grad
+        assert DISPATCHER.get_op(composite).requires_grad is True
+
     def test_composite_compilation_preserves_declared_keys(self):
         """Composite definitions used to be rebuilt from scratch, discarding every declared key.
 
