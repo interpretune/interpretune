@@ -19,6 +19,13 @@ sphinx:
 formats:
   - htmlzip
 
+search:
+  ignore:
+    # Every page under notebooks/ is a redirect stub to the examples subproject (conf.py `redirects`), which the search
+    # index would otherwise list beside the tutorial it forwards to, titled with its bare path. The tutorials are
+    # searched in the subproject itself, which the default search includes.
+    - notebooks/*
+
 python:
   install:
     - requirements: requirements/docs.txt
