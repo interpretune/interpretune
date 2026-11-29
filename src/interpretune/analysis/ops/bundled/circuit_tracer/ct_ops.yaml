@@ -13,6 +13,8 @@ compute_attribution_graph:
   implementation: interpretune.analysis.ops.bundled.circuit_tracer.ct_ops.compute_attribution_graph_impl
   required_techniques: [attribution_graph]
   aliases: [ct_graph]
+  # attribution runs backward passes through the replacement model, which the loop's default no-grad mode forbids
+  requires_grad: true
   input_schema:
     concept_direction:
       datasets_dtype: float32
@@ -109,6 +111,7 @@ head_loadings:
   description: Split the edges into one attribution target across the attention heads of each layer
   implementation: interpretune.analysis.ops.bundled.circuit_tracer.ct_ops.head_loadings_impl
   required_techniques: [head_attribution]
+  requires_grad: true
   # `head_target` is a call-time kwarg because a target can be a token string, a tensor or a `CustomTarget`.
   normal_params:
     head_layers: null
@@ -163,6 +166,7 @@ head_conductance:
   description: Credit each attention head for the measured change of a target between two prompts of the same length
   implementation: interpretune.analysis.ops.bundled.circuit_tracer.ct_ops.head_conductance_impl
   required_techniques: [head_attribution]
+  requires_grad: true
   # `counterfactual_prompt` and `target_weights` are required call-time kwargs, with no default to declare.
   normal_params:
     n_steps: 32

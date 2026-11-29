@@ -1,5 +1,6 @@
 from __future__ import annotations
-from typing import TypeAlias, Any, TYPE_CHECKING
+from typing import TypeAlias, Any, TYPE_CHECKING, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from copy import deepcopy
@@ -121,6 +122,31 @@ def _replacement_transcoders(module: Any) -> nn.Module | None:
     transcoders = getattr(getattr(module, "_replacement_model", None), "transcoders", None)
     transcoders = getattr(transcoders, "_module", transcoders)
     return transcoders if isinstance(transcoders, nn.Module) else None
+
+
+@contextmanager
+def _whole_weight_references(replacement_model: Any) -> Iterator[None]:
+    """Hand circuit-tracer whole copies of the embedding and unembedding it reads by reference, for the block.
+
+    The nnsight replacement model reads both directly, outside any module call (attribution indexes the unembedding by
+    its targets' token ids), so a placement that keeps them as split or sharded ``DTensor``\\ s (FSDP2 under ``ddp``
+    shards every weight between calls) would hand it a tensor it cannot index. Each is gathered once per block and the
+    placed tensor is restored after; a reference that is not a ``DTensor`` is left as it is.
+    """
+    from interpretune.runners.distributed import whole_tensor
+
+    placed: dict[str, torch.Tensor] = {}
+    for name in ("embed_weight", "unembed_weight"):
+        tensor = getattr(replacement_model, name, None)
+        if isinstance(tensor, torch.Tensor) and hasattr(tensor, "full_tensor"):
+            placed[name] = tensor
+    for name, tensor in placed.items():
+        setattr(replacement_model, name, whole_tensor(tensor))
+    try:
+        yield
+    finally:
+        for name, tensor in placed.items():
+            setattr(replacement_model, name, tensor)
 
 
 # The per-layer transcoder methods circuit-tracer calls outside `forward`, each reading the transcoder's parameters.
@@ -653,6 +679,7 @@ class BaseCircuitTracerModule(BaseITModule):
             offload_keeps_parameters,
             refuse_split_base,
         )
+        from interpretune.runners.distributed import unsharded_units
 
         if attribution_kwargs["offload"] == "disk":
             refuse_split_base(
@@ -663,6 +690,8 @@ class BaseCircuitTracerModule(BaseITModule):
         with (
             attribution_frozen(self.replacement_model, self) as thawed,
             offload_keeps_parameters(attribution_kwargs["offload"]),
+            unsharded_units(self),  # attribution's backward starts from captured activations, not FSDP2's hooks
+            _whole_weight_references(self.replacement_model),
         ):
             graph = attribute(prompt=prompt, model=self.replacement_model, **attribution_kwargs)
         transcoders = _replacement_transcoders(self)

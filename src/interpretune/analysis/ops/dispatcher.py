@@ -772,7 +772,10 @@ class AnalysisOpDispatcher:
                 collection_name=op_def.get("collection_name"),
                 collection_version=op_def.get("collection_version"),
                 uses_default_hooks=bool(op_def.get("uses_default_hooks", False)),
-                requires_grad=bool(op_def.get("requires_grad", False)),
+                # an op that needs the gradients capability cannot run in the no-grad mode the analysis loop
+                # otherwise sets for it, so requiring the capability implies the trait
+                requires_grad=bool(op_def.get("requires_grad", False))
+                or any(getattr(c, "value", c) == "gradients" for c in op_def.get("required_capabilities", []) or []),
                 per_latent_preds=bool(op_def.get("per_latent_preds", False)),
                 protocol_cls=op_def.get("protocol_cls"),
             )
@@ -1472,9 +1475,10 @@ class AnalysisOpDispatcher:
             op.input_schema = op_def.input_schema
             op.output_schema = op_def.output_schema
             # A composite carries its OWN declared traits; its members carry theirs (op_state in
-            # particular is bound per-member at call time, not on the composite).
+            # particular is bound per-member at call time, not on the composite). Grad mode is the exception: the
+            # loop sets it once per run from the composite, so one member that needs gradients needs them for all.
             op.uses_default_hooks = op_def.uses_default_hooks
-            op.requires_grad = op_def.requires_grad
+            op.requires_grad = op_def.requires_grad or any(member.requires_grad for member in ops)
             op.per_latent_preds = op_def.per_latent_preds
             return op
 

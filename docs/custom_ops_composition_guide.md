@@ -45,7 +45,9 @@ An op should define:
   framework special-casing op names: `requires_grad` (run the analysis loop with grad enabled),
   `uses_default_hooks` (install the default activation-cache forward/backward hooks), and
   `per_latent_preds` (predictions are emitted per latent model and must be joined across them before
-  scoring). All default to `false`, and hub and local ops declare them exactly as bundled ops do.
+  scoring). All default to `false`, and hub and local ops declare them exactly as bundled ops do. Two cases
+  imply `requires_grad` without declaring it: an op whose `required_capabilities` include `gradients`, and a
+  composite with a member that runs with grad, since the loop sets grad mode once for the whole composite.
 - optional `required_ops` and `required_position_scopes`. `required_ops` names the ops this one needs, of
   either kind: a composition op whose schema it inherits (`get_answer_indices`), or a tensor op it will ask a
   backend to apply (`patch`, `add`, a tensor op a hub collection registers). The loader partitions the two,

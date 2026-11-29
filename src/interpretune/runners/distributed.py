@@ -1570,6 +1570,44 @@ def gradient_sync_off(module: torch.nn.Module) -> Iterator[None]:
 
 
 @contextmanager
+def unsharded_units(module: Any) -> Iterator[None]:
+    """Hold every FSDP2 unit of ``module`` unsharded for the enclosed block, then reshard it.
+
+    FSDP2 gathers a unit's parameters for each forward and each backward and frees them after, relying on its hooks to
+    gather them again. A computation that runs several backward passes over one forward, from activations it captured
+    inside it (as circuit-tracer's attribution does), finds the forward's saved tensors pointing at storage the first
+    backward freed. Each unit gets its own resharding settings back on exit. Unsharding is a collective within each
+    unit's shard group, whose ranks run the block in lockstep. Outside a placement (no FSDP2 units) the block runs as it
+    is.
+    """
+    from torch.distributed.fsdp import FSDPModule
+
+    units = [u for u in module.modules() if isinstance(u, FSDPModule)] if isinstance(module, torch.nn.Module) else []
+    # FSDP2 exposes setters only. A unit reshards after forward when its param groups have a post-forward mesh, and
+    # after backward when they say so; a unit without param groups (no parameters of its own) has nothing to restore.
+    settings = []
+    for unit in units:
+        groups = unit._get_fsdp_state()._fsdp_param_groups
+        settings.append(
+            (
+                any(group.post_forward_mesh_info is not None for group in groups),
+                any(group.reshard_after_backward for group in groups),
+            )
+        )
+    for unit in units:
+        unit.set_reshard_after_forward(False, recurse=False)
+        unit.set_reshard_after_backward(False, recurse=False)
+        unit.unshard()
+    try:
+        yield
+    finally:
+        for unit, (after_forward, after_backward) in zip(units, settings):
+            unit.reshard()
+            unit.set_reshard_after_forward(after_forward, recurse=False)
+            unit.set_reshard_after_backward(after_backward, recurse=False)
+
+
+@contextmanager
 def gathered_weights() -> Iterator[None]:
     """Keep the whole tensors :func:`whole_tensor` gathers for the enclosed block, so each is gathered once.
 
