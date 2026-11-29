@@ -135,11 +135,11 @@ def _whole_weight_references(replacement_model: Any) -> Iterator[None]:
     """
     from interpretune.runners.distributed import whole_tensor
 
-    placed = {
-        name: tensor
-        for name in ("embed_weight", "unembed_weight")
-        if hasattr(tensor := getattr(replacement_model, name, None), "full_tensor")
-    }
+    placed: dict[str, torch.Tensor] = {}
+    for name in ("embed_weight", "unembed_weight"):
+        tensor = getattr(replacement_model, name, None)
+        if isinstance(tensor, torch.Tensor) and hasattr(tensor, "full_tensor"):
+            placed[name] = tensor
     for name, tensor in placed.items():
         setattr(replacement_model, name, whole_tensor(tensor))
     try:
