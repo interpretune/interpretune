@@ -13,7 +13,8 @@
   are split across ranks with ``parallelize_module`` (finetuning-scheduler's ``parallelize_model``), so a model whose
   weights do not fit on one device can be tuned. Every rank sees the same batch, in the same order: the ranks compute
   one forward together rather than each its own share of the data. A packed weight whose views the plan splits (a
-  TransformerLens bridge's joint ``qkv``) is split with them, so they keep sharing its storage.
+  TransformerLens bridge's joint ``qkv``) is split with them, so they keep sharing its storage. A mixture-of-experts
+  module's stacked expert weights are split by interpretune's ``'expert_tp'`` style (:class:`_ExpertTensorParallel`).
 
 The plan is finetuning-scheduler's FSDP2 plan (``finetuning_scheduler.strategies.plan.shard_model``), so the core loop
 takes the same keys (module names, regexes and ``class:`` selectors), per-unit ``fully_shard`` kwargs and aliases
@@ -469,6 +470,179 @@ def _split_packed(group: _PackedGroup, mesh: Any, rank: int) -> None:
         setattr(view_owner, view_attr, torch.nn.Parameter(rebuilt, requires_grad=view.requires_grad))
 
 
+# the `tp_plan` style that splits a mixture-of-experts module's stacked expert weights (:class:`_ExpertTensorParallel`).
+# Interpretune applies it itself: finetuning-scheduler's plan grammar names PyTorch's styles, which split only
+# `nn.Linear` and `nn.Embedding` modules, and transformers stores a model's experts as 3D parameters of one module
+EXPERT_TP_STYLE = "expert_tp"
+_EXPERT_INPUTS = ("hidden_states", "top_k_weights")
+_EXPERT_UNSPLITTABLE = {
+    "has_bias": "a bias, which the summed output would add once per rank",
+    "has_post_expert_norm": "a norm after each expert, which reads the whole of that expert's output",
+}
+
+
+class _SumInputGradient(torch.autograd.Function):
+    """The identity forward, and a backward that sums the input's gradient across ranks: each rank's gradient
+    covers only the slice of every expert that rank computes."""
+
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, group: Any) -> torch.Tensor:
+        ctx.group = group
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx: Any, *grads: torch.Tensor) -> tuple[torch.Tensor, None]:
+        import torch.distributed as dist
+
+        total = grads[0].contiguous().clone()
+        dist.all_reduce(total, group=ctx.group)
+        return total, None
+
+
+class _SumOutput(torch.autograd.Function):
+    """A forward that sums the ranks' partial outputs, and the identity backward: the summed output's gradient is
+    the same on every rank."""
+
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, group: Any) -> torch.Tensor:
+        import torch.distributed as dist
+
+        total = x.contiguous().clone()
+        dist.all_reduce(total, group=group)
+        return total
+
+    @staticmethod
+    def backward(ctx: Any, *grads: torch.Tensor) -> tuple[torch.Tensor, None]:
+        return grads[0], None
+
+
+@dataclass
+class _ExpertTensorParallel:
+    """Expert tensor parallelism for the mixture-of-experts module ``name``, whose experts are stacked 3D weights
+    as transformers stores them (``gate_up_proj`` of shape $(E, 2I, d)$, ``down_proj`` of shape $(E, d, I)$, or
+    each transposed): each rank holds the same slice of every expert's intermediate dimension, computes its part of
+    every routed token's output, and one all-reduce at the module's output makes the output whole. This is
+    transformers' ``moe_tp_experts``.
+
+    The module's inputs (the hidden states and the routing weights) are whole on every rank and their gradients are
+    summed across ranks, so everything outside the module (attention, the router, an intervention) stays whole and
+    trains as it would in one process. ``gate_up_proj`` packs the gate and up projections; each rank holds its slice
+    of both, in the layout the module declares through transformers' experts decorator (``is_concatenated``,
+    ``is_transposed``), so the module's own gating separates them as it would the whole weight, and the parameter's
+    ``full_tensor()`` is the packed weight.
+
+    Built by :func:`_resolve_tp_plan`, which checks the module first (:meth:`check`), and applied after
+    ``parallelize_module`` (:meth:`apply`).
+    """
+
+    name: str
+
+    def check(self, module: torch.nn.Module, world_size: int) -> tuple[int, int, bool]:
+        """The dimension of ``gate_up_proj`` that holds the gate and up projections, the dimension of ``down_proj``
+        that reads them, and whether the two are concatenated (rather than interleaved).
+
+        Raises:
+            MisconfigurationException: If the module does not declare its layout through transformers' experts
+                decorator (``use_experts_implementation``) with stacked ``gate_up_proj`` and ``down_proj`` weights and a
+                forward that takes ``hidden_states`` and ``top_k_weights``; declares biases, a norm after each expert
+                or no gate; or has an intermediate dimension ``world_size`` ranks cannot split evenly.
+        """
+        import inspect
+
+        where = f"`tp_plan` gives {self.name} ({type(module).__name__}) the style '{EXPERT_TP_STYLE}'"
+        params = dict(module.named_parameters(recurse=False))
+        flags = ("has_gate", "is_transposed", "is_concatenated", *_EXPERT_UNSPLITTABLE)
+        accepted = set(inspect.signature(module.forward).parameters)
+        if any(not hasattr(module, f) for f in flags) or not {"gate_up_proj", "down_proj"} <= set(params):
+            raise MisconfigurationException(
+                f"{where}, which splits only an experts module that stores its experts as stacked `gate_up_proj` and"
+                " `down_proj` weights and declares their layout with transformers' experts decorator"
+                " (`use_experts_implementation`). Leave it out of `tp_plan`."
+            )
+        if missing := [name for name in _EXPERT_INPUTS if name not in accepted]:
+            raise MisconfigurationException(
+                f"{where}, which makes its inputs {' and '.join(_EXPERT_INPUTS)} whole on every rank, but its forward"
+                f" takes no {' or '.join(missing)}. Leave it out of `tp_plan`."
+            )
+        declared = [why for flag, why in _EXPERT_UNSPLITTABLE.items() if getattr(module, flag)]
+        declared += [] if module.has_gate else ["no gate, so it holds no `gate_up_proj` to split"]
+        if declared:
+            raise MisconfigurationException(
+                f"{where}, but the module declares {'; '.join(declared)}. The style does not split such experts:"
+                " leave the module out of `tp_plan`."
+            )
+        out_dim, in_dim = (2, 1) if module.is_transposed else (1, 2)
+        gate_up, down = params["gate_up_proj"], params["down_proj"]
+        if gate_up.dim() != 3 or down.dim() != 3 or gate_up.shape[out_dim] != 2 * down.shape[in_dim]:
+            raise MisconfigurationException(
+                f"{where}, but its `gate_up_proj` {tuple(gate_up.shape)} and `down_proj` {tuple(down.shape)} are not"
+                f" stacked expert weights of the layout it declares (`is_transposed={module.is_transposed}`)."
+            )
+        if down.shape[in_dim] % world_size:
+            raise MisconfigurationException(
+                f"{where}, but its experts' intermediate dimension ({down.shape[in_dim]}) is not divisible by the"
+                f" {world_size} ranks. Use a world size that divides it, or leave the module out of `tp_plan`."
+            )
+        return out_dim, in_dim, bool(module.is_concatenated)
+
+    def apply(self, module: torch.nn.Module, mesh: Any, rank: int) -> None:
+        """Replace the module's expert weights with this rank's slices of them (``DTensor``\\ s over ``mesh``) and
+        its forward with one that runs the module on those slices and sums its output across ranks."""
+        from torch.distributed.tensor import DTensor, Shard
+        from torch.distributed.tensor.placement_types import _StridedShard
+
+        out_dim, in_dim, concatenated = self.check(module, mesh.size())
+        gate_up, down = cast(torch.nn.Parameter, module.gate_up_proj), cast(torch.nn.Parameter, module.down_proj)
+        width = down.shape[in_dim]
+        chunk = width // mesh.size()
+        with torch.no_grad():
+            if concatenated:  # [gate; up]: this rank's slice of each, so `_StridedShard` with two sections
+                parts = [gate_up.narrow(out_dim, start + rank * chunk, chunk) for start in (0, width)]
+                local, placement = torch.cat(parts, dim=out_dim), _StridedShard(out_dim, split_factor=2)
+            else:  # [gate_0, up_0, gate_1, up_1, ...]: a contiguous slice keeps each pair together
+                local, placement = gate_up.narrow(out_dim, 2 * rank * chunk, 2 * chunk).contiguous(), Shard(out_dim)
+            down_local = down.narrow(in_dim, rank * chunk, chunk).contiguous()
+        for attr, part, layout, whole in (
+            ("gate_up_proj", local, placement, gate_up),
+            ("down_proj", down_local, Shard(in_dim), down),
+        ):
+            split = DTensor.from_local(part, mesh, [layout], run_check=False, shape=whole.shape, stride=whole.stride())
+            setattr(module, attr, torch.nn.Parameter(split, requires_grad=whole.requires_grad))
+        self._install_forward(module, mesh.get_group())
+
+    @staticmethod
+    def _install_forward(module: torch.nn.Module, group: Any) -> None:
+        import inspect
+
+        from torch.distributed.tensor import DTensor, Partial, Replicate
+
+        original = module.forward
+        signature = inspect.signature(original)
+
+        def whole(x: Any) -> Any:
+            if isinstance(x, DTensor):  # its gradient is each rank's partial one, which the DTensor sums
+                return x.redistribute(placements=[Replicate()]).to_local(grad_placements=[Partial()])
+            return _SumInputGradient.apply(x, group) if isinstance(x, torch.Tensor) else x
+
+        @functools.wraps(original)
+        def forward(*args: Any, **kwargs: Any) -> Any:
+            bound = signature.bind(*args, **kwargs)
+            for name in _EXPERT_INPUTS:
+                if name in bound.arguments:
+                    bound.arguments[name] = whole(bound.arguments[name])
+            params: dict[str, Any] = module._parameters
+            split = {name: params[name] for name in ("gate_up_proj", "down_proj")}
+            # local tensors stand in for the parameters for the call; `to_local` passes their gradients back
+            params.update({name: param.to_local() for name, param in split.items()})
+            try:
+                output = original(*bound.args, **bound.kwargs)
+            finally:
+                params.update(split)
+            return _SumOutput.apply(output, group)
+
+        module.forward = forward
+
+
 def _resolve_plan(
     module: torch.nn.Module,
     fsdp_plan: Mapping[str, Mapping[str, Any] | None] | None,
@@ -504,12 +678,22 @@ def _resolve_plan(
     return dict(sorted(resolved.items(), key=lambda item: item[0].count("."), reverse=True))
 
 
-# the styles transformers declares for the parts of a model the default plan leaves whole (the embedding and the LM
-# head): splitting them needs a loss that reads split logits, which the core loop's losses do not
-_HF_WHOLE_STYLES = ("embedding_rowwise", "colwise_gather_output")
+# the styles transformers declares for the parts of a model the default plan leaves whole: the embedding and the LM
+# head, since splitting them needs a loss that reads split logits, which the core loop's losses do not, and a tensor
+# every rank keeps whole (`replicate`)
+_HF_WHOLE_STYLES = ("embedding_rowwise", "colwise_gather_output", "rowwise_split_input", "replicate")
 # a module transformers leaves whole inside a split layer (query and key norms), whose input is one rank's part of an
 # activation: each rank's gradient covers that part, so the placement sums them (`_sum_partial_gradients`)
 _HF_PARTIAL_GRADIENT_STYLE = "replicated_with_grad_allreduce"
+# transformers' style for a mixture-of-experts module split by expert tensor parallelism, and the styles it gives the
+# module's stacked weights, which `EXPERT_TP_STYLE` splits with the module. transformers names them by the weights'
+# orientation (`rowwise` for a transposed `gate_up_proj`) and does not always mark the packed one; the expert style
+# reads the layout the module itself declares instead
+_HF_EXPERTS_STYLE = "moe_tp_experts"
+_HF_EXPERT_WEIGHT_STYLES = {
+    "gate_up_proj": ("colwise", "packed_colwise", "rowwise", "packed_rowwise"),
+    "down_proj": ("rowwise", "colwise"),
+}
 
 
 def hf_tp_plan(model: torch.nn.Module, prefix: str, world_size: int) -> dict[str, dict[str, Any]]:
@@ -518,37 +702,59 @@ def hf_tp_plan(model: torch.nn.Module, prefix: str, world_size: int) -> dict[str
 
     transformers splits each decoder layer the Megatron way: attention's q, k and v and an MLP's input projections
     column-wise, their output projections row-wise, so each rank computes its own heads and its own slice of the MLP
-    and one all-reduce per projection pair makes the activation whole again. Those entries are kept. The embedding and
-    LM head are left whole, so the logits are whole for the loss.
+    and one all-reduce per projection pair makes the activation whole again. Those entries are kept. A mixture-of-
+    experts module whose stacked expert weights transformers splits the same way (``moe_tp_experts``) takes
+    interpretune's ``'expert_tp'`` style, which splits the weights with it. The embedding and LM head are left whole,
+    so the logits are whole for the loss.
 
     Raises:
-        MisconfigurationException: If the plan holds a style the plan grammar has no counterpart for, or the model's
-            attention heads (or key-value heads) are not divisible by ``world_size``, which would split a head across
-            ranks.
+        MisconfigurationException: If the plan holds a style the plan grammar has no counterpart for, gives an
+            experts module's weights styles other than its ``gate_up_proj`` column-wise and its ``down_proj``
+            row-wise, or splits attention by heads that ``world_size`` does not divide.
     """
     declared = dict(getattr(model, "tp_plan", None) or {})
-    config: Any = getattr(model, "config", None)
-    if hasattr(config, "get_text_config"):  # a multimodal model's heads are its text config's
-        config = config.get_text_config()
-    for attr in ("num_attention_heads", "num_key_value_heads"):
-        heads = getattr(config, attr, None)
-        if declared and isinstance(heads, int) and heads % world_size:
-            raise MisconfigurationException(
-                f"The model's tensor-parallel plan splits attention by heads, but its {attr} ({heads}) is not divisible"
-                f" by the {world_size} ranks. Give `tp_plan` explicitly, or use a world size that divides it."
-            )
+    experts = {key for key, style in declared.items() if style == _HF_EXPERTS_STYLE}
     plan: dict[str, dict[str, Any]] = {}
     for key, style in declared.items():
+        owner, _, attr = key.rpartition(".")
+        if owner in experts:
+            if style not in _HF_EXPERT_WEIGHT_STYLES.get(attr, ()):
+                expected = "; ".join(f"`{w}` {' or '.join(map(repr, s))}" for w, s in _HF_EXPERT_WEIGHT_STYLES.items())
+                raise MisconfigurationException(
+                    f"The model's tensor-parallel plan gives the expert weight {key} the style {style!r}, but"
+                    f" interpretune's '{EXPERT_TP_STYLE}' style splits only an experts module's stacked weights split"
+                    f" as {expected}. Give `tp_plan` explicitly."
+                )
+            continue
         if style in _HF_WHOLE_STYLES or style == _HF_PARTIAL_GRADIENT_STYLE:
             continue
-        if style not in ("colwise", "rowwise"):
+        if style not in ("colwise", "rowwise", _HF_EXPERTS_STYLE):
             raise MisconfigurationException(
                 f"The model's tensor-parallel plan gives {key} the style {style!r}, which interpretune's default plan"
                 " does not translate. Give `tp_plan` explicitly."
             )
         pattern = r"\d+".join(re.escape(part) for part in key.split("*"))
-        plan[f"{re.escape(prefix)}\\.{pattern}" if prefix else pattern] = {"style": style}
+        if style == _HF_EXPERTS_STYLE:  # a key matches names from the start, and an experts module has children
+            pattern, entry = f"{pattern}$", {"style": EXPERT_TP_STYLE}
+        else:
+            entry = {"style": style}
+        plan[f"{re.escape(prefix)}\\.{pattern}" if prefix else pattern] = entry
+    if any(entry["style"] != EXPERT_TP_STYLE for entry in plan.values()):  # experts alone split no heads
+        _check_heads(model, world_size)
     return plan
+
+
+def _check_heads(model: torch.nn.Module, world_size: int) -> None:
+    config: Any = getattr(model, "config", None)
+    if hasattr(config, "get_text_config"):  # a multimodal model's heads are its text config's
+        config = config.get_text_config()
+    for attr in ("num_attention_heads", "num_key_value_heads"):
+        heads = getattr(config, attr, None)
+        if isinstance(heads, int) and heads % world_size:
+            raise MisconfigurationException(
+                f"The model's tensor-parallel plan splits attention by heads, but its {attr} ({heads}) is not divisible"
+                f" by the {world_size} ranks. Give `tp_plan` explicitly, or use a world size that divides it."
+            )
 
 
 def _resolve_tp_plan(
@@ -557,9 +763,15 @@ def _resolve_tp_plan(
     """``tp_plan`` expanded to the modules it selects, each with its parallel style. Without a plan, the module's
     own default (``default_tp_plan``) is used when it declares one.
 
+    finetuning-scheduler resolves every entry but those of interpretune's ``'expert_tp'`` style
+    (:class:`_ExpertTensorParallel`), whose keys select modules by the same grammar and whose modules are checked here,
+    before any rank changes its model.
+
     Raises:
         MisconfigurationException: If there is no plan and the module declares no default, finetuning-scheduler is not
-            installed, or the plan has a key that selects no module or an entry finetuning-scheduler refuses.
+            installed, the plan has a key that selects no module or an entry finetuning-scheduler refuses, an
+            ``'expert_tp'`` entry has options or selects a module another entry also selects, or an experts module
+            cannot be split (:meth:`_ExpertTensorParallel.check`).
     """
     if not tp_plan:
         default = getattr(module, "default_tp_plan", None)
@@ -578,12 +790,42 @@ def _resolve_tp_plan(
             " interpretune's `tune` extra."
         )
     from finetuning_scheduler.core.exceptions import FTSConfigurationError
-    from finetuning_scheduler.strategies.plan import resolve_tp_plan
+    from finetuning_scheduler.strategies.plan import plan_key_modules, resolve_tp_plan
 
+    experts = {k: e for k, e in tp_plan.items() if isinstance(e, Mapping) and e.get("style") == EXPERT_TP_STYLE}
     try:
-        return resolve_tp_plan(module, tp_plan, warn=rank_zero_warn)
+        styles: dict[str, Any] = dict(
+            resolve_tp_plan(module, {k: e for k, e in tp_plan.items() if k not in experts}, warn=rank_zero_warn)
+        )
     except FTSConfigurationError as err:
         raise MisconfigurationException(str(err)) from err
+    named = dict(module.named_modules())
+    for key, entry in experts.items():
+        if options := sorted(set(entry) - {"style"}):
+            raise MisconfigurationException(
+                f"The `tp_plan` entry for '{key}' gives the style '{EXPERT_TP_STYLE}' options it does not take:"
+                f" {', '.join(options)}."
+            )
+        if not (matched := plan_key_modules(key, named)):
+            raise MisconfigurationException(
+                f"The module, regex or class '{key}' specified in `tp_plan` did not match any named modules in the"
+                " provided model."
+            )
+        for name in matched:
+            if parent := next((m for m in matched if name.startswith(f"{m}.")), None):
+                raise MisconfigurationException(
+                    f"The `tp_plan` key '{key}' selects {parent} for the style '{EXPERT_TP_STYLE}' and also its"
+                    f" submodule {name}: a key matches module names from the start, so end it with `$`."
+                )
+            if name in styles:
+                raise MisconfigurationException(
+                    f"`tp_plan` selects {name} for the style '{EXPERT_TP_STYLE}' and for another one. Give each module"
+                    " one style."
+                )
+            style = _ExpertTensorParallel(name)
+            style.check(named[name], world_size)
+            styles[name] = style
+    return styles
 
 
 def _require_fts(fsdp_plan: Mapping[str, Any] | None, default_kwargs: Mapping[str, Any] | None) -> None:
@@ -763,8 +1005,13 @@ def _place_tensor_parallel(
     mesh = init_device_mesh(device_type, (run.world_size,), mesh_dim_names=("tp",))
     from torch.distributed.tensor.parallel import parallelize_module
 
+    experts = {name: style for name, style in styles.items() if isinstance(style, _ExpertTensorParallel)}
     # a meta parameter holds nothing to scatter: each rank's shard is loaded below
-    parallelize_module(module, mesh, styles, src_data_rank=None if on_meta else 0)
+    parallelize_module(
+        module, mesh, {n: s for n, s in styles.items() if n not in experts}, src_data_rank=None if on_meta else 0
+    )
+    for name, style in experts.items():  # each rank cuts its slices from its own copy, which is rank 0's
+        style.apply(module.get_submodule(name), mesh, run.rank)
     for group in groups:
         _split_packed(group, mesh, run.rank)
     run.mesh = mesh
@@ -1297,8 +1544,53 @@ def _load_from_checkpoint_files(module: torch.nn.Module, run: DistributedRun) ->
             f" uninitialized or misplaced. Keys no model key matches: {unknown[:5]}; parameters no key supplies:"
             f" {unsupplied[:5]}."
         )
-    load({key: targets[name] for key, name in mapped.items()}, storage_reader=HuggingFaceStorageReader(path))
+    strided = {key: name for key, name in mapped.items() if name in params and _strided(params[name])}
+    readable = {key: targets[name] for key, name in mapped.items() if key not in strided}
+    load(readable, storage_reader=HuggingFaceStorageReader(path))
+    if strided:
+        _load_strided(path, {key: params[name] for key, name in strided.items()})
     object.__delattr__(module, META_INIT_CHECKPOINT)
+
+
+def _strided(param: torch.Tensor) -> bool:
+    from torch.distributed.tensor import DTensor
+    from torch.distributed.tensor.placement_types import _StridedShard
+
+    return isinstance(param, DTensor) and any(isinstance(p, _StridedShard) for p in param.placements)
+
+
+def _load_strided(path: str, params: Mapping[str, Any]) -> None:
+    """Read each rank's slices of the parameters split with ``_StridedShard`` (a packed weight's sections, see
+    :func:`_split_packed` and :class:`_ExpertTensorParallel`), by checkpoint key, from the safetensors files.
+
+    ``torch.distributed.checkpoint`` reads one contiguous block of a tensor per rank, and a strided split holds one
+    block per section, so it would load the wrong values, with no error.
+    """
+    import json
+
+    from safetensors import safe_open
+
+    index = os.path.join(path, "model.safetensors.index.json")
+    if os.path.isfile(index):
+        with open(index, encoding="utf-8") as f:
+            files = {key: os.path.join(path, file) for key, file in json.load(f)["weight_map"].items()}
+    else:
+        files = dict.fromkeys(params, os.path.join(path, "model.safetensors"))
+    for key, param in params.items():
+        (placement,) = param.placements  # a one-dimensional mesh
+        dim, sections = placement.dim, placement.split_factor
+        local = param.to_local()
+        chunk, length = local.shape[dim] // sections, param.shape[dim] // sections
+        start = param.device_mesh.get_local_rank() * chunk
+        with safe_open(files[key], framework="pt") as f:
+            whole = f.get_slice(key)
+            parts = []
+            for i in range(sections):
+                index_ = [slice(None)] * param.dim()
+                index_[dim] = slice(i * length + start, i * length + start + chunk)
+                parts.append(whole[tuple(index_)])
+        with torch.no_grad():
+            local.copy_(torch.cat(parts, dim=dim))
 
 
 def _copy_from_rank0(model: torch.nn.Module, full: Mapping[str, torch.Tensor], run: DistributedRun) -> None:

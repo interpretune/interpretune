@@ -139,6 +139,36 @@ run_cfg:
 Where a split layer hands on each rank's local shard instead (the default), the splice is refused, naming the site and
 this fix: a latent model's when the module is placed, an SAE's at the first forward pass.
 
+### Mixture-of-experts models under `tp`
+
+transformers stores a mixture-of-experts layer's experts as stacked 3D weights of one module: `gate_up_proj` of shape
+$(E, 2I, d)$ and `down_proj` of shape $(E, d, I)$, for $E$ experts of intermediate size $I$ over a hidden size $d$.
+PyTorch's `colwise` and `rowwise` split only linear and embedding layers, so interpretune's `expert_tp` style splits
+these: each rank holds the same slice of every expert's intermediate dimension, computes its part of every routed
+token's output, and one all-reduce at the module's output makes the output whole. The module's inputs (the hidden
+states and the routing weights) are whole on every rank and their gradients are summed across ranks, so attention, the
+router and an intervention outside the module stay whole and train as they do in one process.
+
+A model whose declared plan splits its experts (`moe_tp_experts` in transformers, as Inkling 2 Mini and Mixtral
+declare) takes the style by default, beside any attention entries the plan has. Inkling 2 Mini's plan splits only the
+experts, which hold about 98 percent of each layer's weights, so its attention and router are whole on every rank. In a
+plan of your own, name the experts modules and end the key with `$`, since a regex key matches module names from the
+start and an experts module has children:
+
+```yaml
+run_cfg:
+  placement: tp
+  tp_plan:
+    model\.model\.layers\.\d+\.mlp\.experts$:
+      style: expert_tp
+```
+
+`gate_up_proj` packs the gate and up projections. Each rank holds its slice of both, in the layout the module declares
+through transformers' experts decorator (concatenated or interleaved, transposed or not), so the parameter's
+`full_tensor()` is the packed weight, and a model built with `meta_init` loads each rank's slices from rank 0's copy or
+from the checkpoint's files. An experts module that declares biases, a norm after each expert or no gate is refused,
+and so is one whose intermediate dimension the ranks do not divide.
+
 ### Circuit-tracer attribution under `tp`
 
 A circuit-tracer composition over nnsight attributes a split model as it does a whole one. The plan transformers
