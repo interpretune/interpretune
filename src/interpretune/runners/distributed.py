@@ -90,6 +90,8 @@ class DistributedRun:
         shard_lockstep: Whether the ranks of one shard group take the same batches and make every call together, as
             the analysis runner needs (its steps make data-dependent numbers of calls, so ranks whose collectives must
             match cannot take different batches). The core loops leave it off, so every rank takes its own data.
+        plain_params: Whether the placement left some parameters plain tensors beside FSDP2's ``DTensor``\\ s (frozen
+            or unloaded weights under ``ddp``), so an optimizer group can hold both kinds (see :func:`step_per_tensor`).
     """
 
     placement: str
@@ -100,6 +102,7 @@ class DistributedRun:
     mesh: Any = field(default=None, repr=False)
     shard_size: int = 1
     shard_lockstep: bool = False
+    plain_params: bool = False
 
     @property
     def data_parallel(self) -> bool:
@@ -670,13 +673,9 @@ def place_module(
             shard_model(module, mesh, units, default_kwargs=fsdp_default_kwargs)
         except FTSConfigurationError as err:
             raise MisconfigurationException(str(err)) from err
-    elif unloaded:
-        # FSDP2 manages only the trainable tensors: weights a `materialize` build left unloaded, and the frozen ones it
-        # loaded, stay out of it on every rank, so no step gathers or reduces them
-        frozen = [param for param in held if getattr(param, FROM_CHECKPOINT, False) and not param.requires_grad]
-        _average_thawed_gradients(frozen)
-        ignored = {param for param in module.parameters() if id(param) in unloaded} | set(frozen)
-        fully_shard(module, mesh=mesh, ignored_params=ignored)
+    elif left_out := _left_out_of_fsdp(module, run, unloaded, on_meta):
+        fully_shard(module, mesh=mesh, ignored_params=left_out)
+        run.plain_params = True
     else:
         fully_shard(module, mesh=mesh)
     run.mesh = mesh
@@ -701,6 +700,30 @@ def _refuse_materialized_placement(
             "Under 'ddp', a model built with `materialize` is one FSDP2 unit managing only its trainable tensors (its"
             " frozen and unloaded weights stay out of FSDP2), so `fsdp_plan` and `fsdp_default_kwargs` do not apply."
         )
+
+
+def _left_out_of_fsdp(
+    module: torch.nn.Module, run: DistributedRun, unloaded: set[int], on_meta: bool
+) -> set[torch.nn.Parameter]:
+    """The parameters a ``ddp`` placement without a plan leaves out of FSDP2: weights a ``materialize`` build left
+    unloaded and, when each replica is one rank, every weight frozen when the module is placed.
+
+    FSDP2 over a shard dimension of one rank still copies each parameter it manages into a fresh unsharded buffer on
+    every pass, so a frozen model placed whole would pay a device-local copy of each layer it runs per forward and
+    backward. Left out, a frozen weight is a plain tensor every rank holds whole, and only the trainable tensors are
+    managed. Each one gets a gradient-averaging hook, so a schedule that thaws it later keeps one replica. Under HSDP
+    (``fsdp_shard_size`` above one) frozen weights stay managed, since sharding them within a replica is the memory the
+    larger shard dimension was asked for. A ``meta_init`` build keeps them managed too: it is filled after sharding,
+    by a load that has only been shown to fill the tensors FSDP2 manages.
+    """
+    if run.placement != "ddp":
+        return set()
+    left_out = {param for param in module.parameters() if id(param) in unloaded}
+    if run.shard_size == 1 and not on_meta:
+        frozen = [param for param in module.parameters() if id(param) not in unloaded and not param.requires_grad]
+        _average_thawed_gradients(frozen)
+        left_out.update(frozen)
+    return left_out
 
 
 def _average_thawed_gradients(params: Sequence[torch.nn.Parameter]) -> None:
@@ -875,28 +898,31 @@ def _gather_activation_splices(module: torch.nn.Module) -> None:
 
 
 def step_per_tensor(optimizers: Iterable[Any], run: DistributedRun | None) -> None:
-    """Under ``tp``, have each optimizer step its parameters one tensor at a time.
+    """Under ``tp``, or ``ddp`` with weights left out of FSDP2, have each optimizer step its parameters one tensor
+    at a time.
 
     The layers a plan splits hold ``DTensor`` parameters and the rest plain tensors, and a parameter group can hold
-    both. torch's multi-tensor (``foreach``) and fused kernels, the default for CUDA parameters, take a group's tensors
-    in one call, which ``DTensor`` refuses when it mixes the two kinds. So ``foreach`` is turned off on every group and
-    on the optimizer's defaults, which the groups a tuning scheduler adds at a phase transition take. Other placements
-    are left alone: under them every parameter is a ``DTensor``.
+    both. So can one under ``ddp`` once a weight left out of FSDP2 (frozen when the module was placed) is thawed.
+    torch's multi-tensor (``foreach``) and fused kernels, the default for CUDA parameters, take a group's tensors in one
+    call, which ``DTensor`` refuses when it mixes the two kinds. So ``foreach`` is turned off on every group and on the
+    optimizer's defaults, which the groups a tuning scheduler adds at a phase transition take. Other placements are
+    left alone: under them every parameter is a ``DTensor``.
 
     Raises:
         MisconfigurationException: An optimizer asks for ``foreach`` or ``fused`` explicitly.
     """
-    if run is None or run.placement != "tp":
+    if run is None or not (run.placement == "tp" or run.plain_params):
         return
+    kinds = "split (DTensor)" if run.placement == "tp" else "FSDP2-managed (DTensor)"
     for optimizer in optimizers:
         for where, group in (("defaults", optimizer.defaults), *enumerate(optimizer.param_groups)):
             for kernel in ("foreach", "fused"):
                 if group.get(kernel):
                     where = where if where == "defaults" else f"parameter group {where}"
                     raise MisconfigurationException(
-                        f"{type(optimizer).__name__} asks for `{kernel}=True` ({where}), but under placement 'tp' a"
-                        " parameter group can hold split (DTensor) and whole parameters, which those kernels cannot"
-                        f" take in one call: leave `{kernel}` unset."
+                        f"{type(optimizer).__name__} asks for `{kernel}=True` ({where}), but under placement"
+                        f" '{run.placement}' a parameter group can hold {kinds} and whole parameters, which those"
+                        f" kernels cannot take in one call: leave `{kernel}` unset."
                     )
             if "foreach" in group:
                 group["foreach"] = False

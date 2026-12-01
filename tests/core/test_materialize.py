@@ -231,17 +231,19 @@ def _launch(checkpoint, out_dir, mode: str) -> list[dict]:
 
 @pytest.mark.skipif(sys.platform != "linux", reason="two gloo ranks under torch.distributed.run, on Linux only")
 @pytest.mark.skipif(not torch.distributed.is_available(), reason="torch.distributed is unavailable")
-def test_ddp_trains_over_a_materialized_model_moving_only_trainable_tensors(tiny_llama, tmp_path):
-    """Two ranks training a steering vector (and a frozen weight thawed after placement) over a materialized model
-    match one process on both inputs step for step.
+@pytest.mark.parametrize("mode", ["materialized", "whole"])
+def test_ddp_trains_over_a_frozen_model_moving_only_trainable_tensors(tiny_llama, tmp_path, mode):
+    """Two ranks training a steering vector (and a frozen weight thawed after placement) over a frozen model, built
+    with ``materialize`` or loaded whole, match one process on both inputs step for step.
 
     Unloaded weights stay on the meta device and frozen ones out of FSDP2, so the collectives move only the trainable
-    tensors, where the same model placed whole gathers its frozen weights on every pass.
+    tensors, where a model frozen only after placement has FSDP2 copy its frozen weights on every pass.
     """
     _, path = tiny_llama
     steps = 3  # the worker's STEPS
-    for record in _launch(path, tmp_path / "materialized", "materialized"):
-        assert record["steer_type"] == "DTensor" and record["thawed_type"] == "Parameter" and record["meta_params"] > 0
+    for record in _launch(path, tmp_path / mode, mode):
+        assert record["steer_type"] == "DTensor" and record["thawed_type"] == "Parameter"
+        assert (record["meta_params"] > 0) == (mode == "materialized")
         assert record["steer_moved"] > 0
         assert max(record["steer_diffs"]) < 1e-6 and max(record["thawed_diffs"]) < 1e-6
         # per step: one all-reduce of the steering vector's gradient (FSDP2's) and one of the thawed weight's (its
@@ -249,8 +251,16 @@ def test_ddp_trains_over_a_materialized_model_moving_only_trainable_tensors(tiny
         assert set(record["calls"]) == {"all_reduce", "alloc_storage"}
         assert record["elements"]["all_reduce"] == steps * (record["steer_elements"] + record["thawed_elements"])
         assert record["elements"]["alloc_storage"] == steps * record["steer_elements"]
-    for record in _launch(path, tmp_path / "whole", "whole"):
-        # the instrument's positive control: placed whole, every frozen weight gets an unsharded buffer each pass
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="two gloo ranks under torch.distributed.run, on Linux only")
+@pytest.mark.skipif(not torch.distributed.is_available(), reason="torch.distributed is unavailable")
+def test_ddp_copies_frozen_weights_it_manages_on_every_pass(tiny_llama, tmp_path):
+    """The instrument's positive control: a model placed trainable and frozen afterwards (as a schedule set up
+    after placement freezes it) stays managed by FSDP2, which gives every frozen weight an unsharded buffer each
+    pass."""
+    _, path = tiny_llama
+    for record in _launch(path, tmp_path / "managed", "managed"):
         assert record["elements"]["alloc_storage"] >= record["frozen_elements"] > 0
 
 

@@ -7,8 +7,10 @@ placement one frozen loaded weight is thawed, as a later phase of a schedule wou
 process training the same tensors on both inputs (the mean of the two losses) over the whole model. Every collective
 FSDP2 or the placement issues during training is counted, with the elements it moves.
 
-With ``--mode whole``, the whole model is loaded, frozen and placed the usual way, and one forward and backward is
-counted: what today's ``ddp`` moves for frozen weights.
+With ``--mode whole``, the whole model is loaded and frozen before placement, then trained and compared the same way.
+
+With ``--mode managed``, the whole model is placed trainable and frozen only afterwards (as a schedule set up after
+placement freezes it), and one forward and backward is counted: what FSDP2 moves for the frozen weights it manages.
 
 Writes ``<out_dir>/rank<rank>.json``.
 """
@@ -129,7 +131,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--out-dir", required=True)
-    parser.add_argument("--mode", choices=("materialized", "whole"), default="materialized")
+    parser.add_argument("--mode", choices=("materialized", "whole", "managed"), default="materialized")
     args = parser.parse_args()
 
     from transformers import AutoConfig, LlamaForCausalLM
@@ -141,7 +143,7 @@ def main() -> None:
     assert run is not None
     init_process_group(run)
     states = _states(args.checkpoint, run.world_size)
-    if args.mode == "whole":
+    if args.mode in ("whole", "managed"):
         model = LlamaForCausalLM.from_pretrained(args.checkpoint).eval()
     else:
         with params_on_meta():
@@ -150,9 +152,12 @@ def main() -> None:
         names = materialized_parameters(model, ADDRESSES)
         load_materialized(model, args.checkpoint, names, torch.device("cpu"), model.dtype)
         refuse_unmaterialized(model, ADDRESSES)
-    model.requires_grad_(False)
     holder = Holder(model)
+    if args.mode != "managed":
+        model.requires_grad_(False)
     place_module(holder, run)
+    if args.mode == "managed":
+        model.requires_grad_(False)
     frozen_elements = sum(p.numel() for n, p in holder.named_parameters() if n != "steer" and not p.is_meta)
     out: dict = {
         "steer_type": type(holder.steer).__name__,
@@ -161,7 +166,7 @@ def main() -> None:
         "frozen_elements": frozen_elements,
     }
     counted = _Counted()
-    if args.mode == "whole":
+    if args.mode == "managed":
         holder(states[run.rank]).logsumexp(-1).sum().backward()
     else:
         thawed = holder.model.get_parameter(THAWED)

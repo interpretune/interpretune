@@ -540,6 +540,41 @@ class TestPlacementChecks:
         with pytest.raises(MisconfigurationException, match=f"`{kernel}=True` \\(defaults\\).*placement 'tp'"):
             step_per_tensor([optimizer], DistributedRun("tp", rank=0, local_rank=0, world_size=2))
 
+    def test_ddp_with_weights_left_out_of_fsdp2_steps_one_tensor_at_a_time(self):
+        # a frozen weight left out of FSDP2 and thawed later is a plain tensor in a group of DTensors
+        run = DistributedRun("ddp", rank=0, local_rank=0, world_size=2, plain_params=True)
+        optimizer = torch.optim.AdamW(nn.Linear(2, 2).parameters())
+        step_per_tensor([optimizer], run)
+        assert optimizer.defaults["foreach"] is False and optimizer.param_groups[0]["foreach"] is False
+        with pytest.raises(MisconfigurationException, match="placement 'ddp'.*FSDP2-managed"):
+            step_per_tensor([torch.optim.AdamW(nn.Linear(2, 2).parameters(), fused=True)], run)
+        untouched = torch.optim.AdamW(nn.Linear(2, 2).parameters())
+        step_per_tensor([untouched], DistributedRun("ddp", rank=0, local_rank=0, world_size=2))
+        assert untouched.defaults["foreach"] is None
+
+    @pytest.mark.parametrize(
+        "placement, shard_size, on_meta, expected",
+        [
+            ("ddp", 1, False, {"0.weight", "unloaded"}),  # one rank per replica: frozen weights stay out
+            ("ddp", 2, False, {"unloaded"}),  # HSDP: frozen weights stay sharded within a replica
+            ("ddp", 1, True, {"unloaded"}),  # a meta-init build is filled through FSDP2's managed tensors
+            ("fsdp2", 1, False, set()),
+        ],
+        ids=["replicas", "hsdp", "meta-init", "fsdp2"],
+    )
+    def test_ddp_leaves_frozen_and_unloaded_weights_out_of_fsdp2(self, placement, shard_size, on_meta, expected):
+        from interpretune.runners.distributed import _left_out_of_fsdp
+
+        module = nn.Sequential(nn.Linear(2, 2), nn.Linear(2, 2))
+        module[0].weight.requires_grad_(False)
+        module.register_parameter("unloaded", nn.Parameter(torch.empty(2, device="meta")))
+        run = DistributedRun(placement, rank=0, local_rank=0, world_size=4, shard_size=shard_size)
+        names = {id(p): n for n, p in module.named_parameters()}
+        left_out = _left_out_of_fsdp(module, run, {id(module.unloaded)}, on_meta)
+        assert {names[id(p)] for p in left_out} == expected
+        # the hook a later thaw relies on leaves the weight as frozen as it was
+        assert not module[0].weight.requires_grad and module[1].weight.requires_grad
+
     def test_plan_under_single_placement_is_refused(self):
         with pytest.raises(MisconfigurationException, match="but the placement is 'single'"):
             SessionRunnerCfg(module=MagicMock(), datamodule=MagicMock(), fsdp_plan={"class:Block": {}})

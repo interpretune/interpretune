@@ -259,6 +259,27 @@ run_cfg:
 
 `fsdp_shard_size` is refused under any other placement.
 
+### Frozen weights under `ddp`
+
+FSDP2 over a shard dimension of one rank still copies every parameter it manages into a fresh unsharded buffer on each
+forward and backward. For a small trainable intervention over a frozen model, that is a copy of every layer the pass
+runs, each step, for weights that never change. So under `ddp` without a plan, when each replica is one rank (the
+default `fsdp_shard_size: 1`), a weight that is frozen when the module is placed stays out of FSDP2. It is a plain
+tensor every rank holds whole, broadcast from rank 0 at placement (a `materialize` build's loaded weights are read from
+the checkpoint by every rank instead, and its unloaded ones stay out too). FSDP2 manages only the trainable tensors, so
+the only collective a step makes is their gradient all-reduce, and the only unsharded buffers are theirs.
+
+A weight left out that a later phase thaws averages its gradient across the ranks through its own hook, so the replicas
+stay one. An optimizer group can then hold plain and FSDP2-managed tensors, which torch's multi-tensor kernels refuse
+in one call, so every optimizer steps one tensor at a time (`foreach` off), and asking for `foreach` or `fused` is
+refused.
+
+What counts is the state when the module is placed, which is before its optimizers and any tuning scheduler are set
+up. finetuning-scheduler freezes the model when training starts, after placement, so the weights a schedule freezes
+stay managed and keep paying the copy; freeze them when the module is built to leave them out. Under HSDP
+(`fsdp_shard_size` above one) frozen weights stay managed, since sharding them within a replica is the memory the larger
+shard dimension was asked for, and so do those of a `meta_init` build, which is filled after sharding.
+
 ## Models larger than one rank's accelerator
 
 By default every rank builds the whole model before it is sharded or split, so each rank must fit it once. For a model
