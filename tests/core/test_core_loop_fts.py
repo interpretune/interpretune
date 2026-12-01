@@ -76,6 +76,40 @@ def test_an_optimizer_is_required():
         core_loop._train(module, max_epochs=1, callbacks=[FTSCoreCallback(TWO_PHASES)])
 
 
+def test_an_explicit_schedule_freezes_what_its_first_phase_leaves_frozen_before_placement():
+    """Before the runner places the module, an explicit schedule freezes what its first phase leaves frozen, so a
+    placement that acts on frozen weights (``ddp`` leaves them out of FSDP2) sees the schedule's state; the tuning
+    scheduler's setup then freezes the same set, and a later phase thaws a weight frozen this early as it would
+    any."""
+    module = core_loop.TinyModule()
+    initial = {n: p.detach().clone() for n, p in module.named_parameters()}
+    fts = FTSCoreCallback(TWO_PHASES, tuning_scheduler_kwargs={"optimizer": _sgd()})
+    fts.on_before_placement(module, None)
+    assert {n: p.requires_grad for n, p in module.named_parameters()} == {"model.weight": False, "model.bias": True}
+    snaps = Snapshots()
+    core_loop._train(module, max_epochs=2, callbacks=[fts, snaps])
+    first, second = snaps.params
+    assert torch.equal(first["model.weight"], initial["model.weight"])
+    assert not torch.equal(second["model.weight"], first["model.weight"])
+
+
+def test_the_default_schedule_leaves_the_module_as_it_is_before_placement():
+    """The default schedule is generated from the view when the tuning scheduler is set up, so nothing is known to
+    freeze before placement."""
+    module = core_loop.TinyModule()
+    FTSCoreCallback(tuning_scheduler_kwargs={"optimizer": _sgd()}).on_before_placement(module, None)
+    assert all(p.requires_grad for p in module.parameters())
+
+
+def test_a_tuning_scheduler_that_cannot_compile_before_setup_is_refused(monkeypatch):
+    """Without setup's own compile steps the schedule's first phase cannot be resolved before placement, which is
+    refused rather than skipped: skipping would leave the schedule's frozen weights managed with no sign of it."""
+    fts = FTSCoreCallback(TWO_PHASES, tuning_scheduler_kwargs={"optimizer": _sgd()})
+    monkeypatch.setattr(fts, "build_tuning_scheduler", lambda module: object())
+    with pytest.raises(MisconfigurationException, match="lacks _resolve_view, _load_schedule, _validate_schedule"):
+        fts.on_before_placement(core_loop.TinyModule(), None)
+
+
 def test_a_schedule_longer_than_the_loop_budget_is_reported(recwarn):
     module = core_loop.TinyModule()
     schedule = {

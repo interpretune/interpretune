@@ -104,6 +104,28 @@ def _instantiate_tuning_scheduler_kwargs(kwargs: Mapping[str, Any]) -> dict[str,
     return built
 
 
+def _first_phase_params(tuning_scheduler: Any) -> tuple[str, ...]:
+    """The parameters ``tuning_scheduler``'s first phase thaws, compiled through its view as its ``setup`` compiles
+    them, without setting it up: setup also freezes the model, builds the optimizer and runs the phase hooks, none
+    of which may happen before placement.
+
+    finetuning-scheduler has no public entry point that compiles a schedule without setting up, so this runs setup's own
+    first three steps. A tuning scheduler without them is refused rather than skipped, since skipping would leave the
+    schedule's frozen weights managed with no sign of it.
+    """
+    steps = ("_resolve_view", "_load_schedule", "_validate_schedule")
+    if missing := [step for step in steps if not callable(getattr(tuning_scheduler, step, None))]:
+        raise MisconfigurationException(
+            f"FTSCoreCallback resolves the schedule's first phase before placement through the tuning scheduler's"
+            f" {', '.join(steps)}, and this {type(tuning_scheduler).__name__} lacks {', '.join(missing)}: use the"
+            " finetuning-scheduler revision interpretune pins."
+        )
+    tuning_scheduler._view = tuning_scheduler._resolve_view()
+    tuning_scheduler._schedule = tuning_scheduler._load_schedule()
+    tuning_scheduler._validate_schedule()
+    return tuple(tuning_scheduler._schedule[0]["params"])
+
+
 class FTSCoreCallback:
     """Drive finetuning-scheduler's ``TuningScheduler`` from the core training loop.
 
@@ -165,6 +187,23 @@ class FTSCoreCallback:
             kwargs.setdefault("lr_scheduler_cfg", {k: lrs_cfg[k] for k in _LR_STEP_KEYS if k in lrs_cfg})
         return TuningScheduler(module, self.schedule, **kwargs)
 
+    def on_before_placement(self, module: Any, run: Any) -> None:
+        """Freeze every parameter the schedule's first phase leaves frozen, before the runner places ``module``.
+
+        A placement acts on what is trainable when it places the module: ``ddp`` with one rank per replica leaves each
+        frozen weight out of FSDP2, so it is held once instead of copied into an unsharded buffer on every pass. The
+        tuning scheduler freezes the model only when training starts, after placement, so without this the weights a
+        schedule freezes would stay managed and keep paying that copy. Its setup freezes the same set again, so other
+        placements are unchanged. Only an explicit schedule is known this early: the default schedule and a factory's
+        are left to the tuning scheduler's setup, and their frozen weights stay managed.
+        """
+        if self.schedule is None:
+            return
+        thawed = set(_first_phase_params(self.build_tuning_scheduler(module)))
+        for name, param in module.named_parameters():
+            if name not in thawed:
+                param.requires_grad_(False)
+
     def _install(self, ctx: Any) -> None:
         """Make the tuning scheduler's optimizer the module's (it can change at a phase transition), with no
         module-owned lr schedulers left for the loop to step, and give the module's memory profiler the schedule's
@@ -173,7 +212,7 @@ class FTSCoreCallback:
         Interventions training several copies in one pass are checked first (``require_copies_exact``): the phase
         must thaw nothing the copies share and the optimizer's update must be elementwise.
         """
-        from interpretune.runners.distributed import step_per_tensor
+        from interpretune.runners.distributed import refuse_unsynchronized, step_per_tensor
         from interpretune.tuning.interventions import require_copies_exact
 
         assert self.tuning_scheduler is not None
@@ -181,6 +220,7 @@ class FTSCoreCallback:
         # every install follows a possible phase transition, which may thaw a tensor the copies would share
         require_copies_exact(ctx.module, optimizers)
         step_per_tensor(optimizers, ctx.dist_run)
+        refuse_unsynchronized(ctx.module, optimizers, ctx.dist_run)
         state = getattr(ctx.module, "_it_state", None)
         if state is not None:
             state._it_optimizers, state._it_lr_scheduler_configs = optimizers, lr_scheduler_configs
