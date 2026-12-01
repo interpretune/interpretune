@@ -19,6 +19,7 @@ from interpretune.runners.distributed import (
     place_module,
     rank_device,
     reduce_metrics,
+    refuse_unsynchronized,
     resolve_placement,
     step_per_tensor,
 )
@@ -192,6 +193,10 @@ class CoreCallback(Protocol):
     """A callback for the core training loop. Every method is optional: the loop calls only those a callback
     defines.
 
+    - ``on_before_placement(module, run)``: once, under a distributed placement, after the session is built and before
+      the runner places ``module`` under ``run`` (a :class:`~interpretune.runners.distributed.DistributedRun`), so a
+      callback can freeze what it will freeze anyway while the placement can still act on it. It is called with the
+      module and the run rather than a loop context, which does not exist yet.
     - ``on_train_start(ctx)`` and ``on_train_end(ctx)``: once per run.
     - ``on_train_epoch_start(ctx)``: before each epoch's first batch.
     - ``on_train_step_end(ctx, outputs)``: after each optimizer step (and any step-interval lr scheduler step).
@@ -889,6 +894,9 @@ class SessionRunner:
             self.run_cfg.module.device = rank_device(self.dist_run)
         with self.dist_run.rank_zero_first():
             it_init(**self.run_cfg.it_session, prepare_data=self.dist_run.local_rank == 0, configure_optimizers=False)
+        for callback in self.run_cfg.callbacks:
+            if callable(before_placement := getattr(callback, "on_before_placement", None)):
+                before_placement(self.run_cfg.module, self.dist_run)
         place_module(
             self.run_cfg.module,
             self.dist_run,
@@ -899,6 +907,7 @@ class SessionRunner:
         )
         it_configure_optimizers(self.run_cfg.module)
         step_per_tensor(self.run_cfg.module.optimizers or (), self.dist_run)
+        refuse_unsynchronized(self.run_cfg.module, self.run_cfg.module.optimizers or (), self.dist_run)
 
     def it_session_end(self):
         """Dispatch any phase-specific session end hooks."""
