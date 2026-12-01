@@ -259,6 +259,28 @@ run_cfg:
 
 `fsdp_shard_size` is refused under any other placement.
 
+### Frozen weights under `ddp`
+
+FSDP2 over a shard dimension of one rank still copies every parameter it manages into a fresh unsharded buffer on each
+forward and backward. For a small trainable intervention over a frozen model, that is a copy of every layer the pass
+runs, each step, for weights that never change. So under `ddp` without a plan, when each replica is one rank (the
+default `fsdp_shard_size: 1`), a weight that is frozen when the module is placed stays out of FSDP2. It is a plain
+tensor every rank holds whole, broadcast from rank 0 at placement (a `materialize` build's loaded weights are read from
+the checkpoint by every rank instead, and its unloaded ones stay out too). FSDP2 manages only the trainable tensors, so
+the only collective a step makes is their gradient all-reduce, and the only unsharded buffers are theirs.
+
+A weight left out that a later phase thaws averages its gradient across the ranks through its own hook, so the replicas
+stay one. An optimizer group can then hold plain and FSDP2-managed tensors, which torch's multi-tensor kernels refuse
+in one call, so every optimizer steps one tensor at a time (`foreach` off), and asking for `foreach` or `fused` is
+refused. Under either data-parallel placement, an optimizer holding a parameter that is neither managed by FSDP2 nor
+given that hook (one attached after the runner placed the module) is refused, since each rank would train its own copy.
+
+What counts is the state when the module is placed, which is before its optimizers and any tuning scheduler are set
+up. finetuning-scheduler freezes the model when training starts, after placement, so the weights a schedule freezes
+stay managed and keep paying the copy; freeze them when the module is built to leave them out. Under HSDP
+(`fsdp_shard_size` above one) frozen weights stay managed, since sharding them within a replica is the memory the larger
+shard dimension was asked for, and so do those of a `meta_init` build, which is filled after sharding.
+
 ## Models larger than one rank's accelerator
 
 By default every rank builds the whole model before it is sharded or split, so each rank must fit it once. For a model
@@ -323,6 +345,43 @@ transcoders are registered inside it). The transcoders must be loaded eagerly (`
 `lazy_decoder: false`), since a lazily loaded weight is read from disk rather than held as a parameter, and the
 composition needs an `nnsight_cfg` without `device_map` or remote execution; `meta_init_load: dcp` is refused, since the
 transcoders are not in the model's checkpoint. Each of these is refused.
+
+## Loading only the layers a computation runs
+
+A run that starts mid-model (its input a stored activation at one layer, with the model frozen) executes only the
+layers after that point, the final norm and the head. `materialize` builds such a model: it names the modules to load
+with venngram addresses (`layers:13:` on a model with one block list, `module:<path>` for any module), and only their
+tensors are read from the checkpoint, onto the one device `device_map` names (the CPU without one). For Inkling 2 Mini's
+post-loop layers, final input, final norm and head (Inkling has a vision tower's block list beside the language
+model's, so `layers:` is ambiguous there and the modules are named by path):
+
+```yaml
+module_cfg:
+  init_args:
+    hf_from_pretrained_cfg:
+      init_args:
+        materialize: ["module:model.language_model.layers.18", "module:model.language_model.layers.19",
+                      "module:model.language_model.layers.20", "module:model.language_model.layers.21",
+                      "module:model.language_model.layers.22", "module:model.language_model.layers.23",
+                      "module:model.language_model.final_input", "module:model.language_model.norm", "module:lm_head"]
+        pretrained_kwargs:
+          device_map: cuda:0
+```
+
+The model is built on the meta device and is not truncated, so layer indices, the tunable view and site addresses keep
+their original numbering. The checkpoint is read through transformers' own conversion function, which applies the
+model's key renamings and weight converters (merging, splitting or dequantizing tensors) exactly as `from_pretrained`
+does, and is given only the keys whose converted name is a selected parameter, so no other tensor is read. A converter
+that builds one parameter from several stored tensors (an expert stack, a query kept outside its layer) reads all of
+them. `from_pretrained` itself is not used, because its last step allocates and initializes every parameter it did not
+load, which is the memory this avoids.
+
+Every other parameter stays on the meta device, and its module refuses to be called, naming itself and the
+`materialize` list, so a computation that reaches an unloaded module fails rather than computing on empty weights. A
+module is loaded whole: an address that selects only some of a module's own parameters is refused, as is one that
+selects nothing. A parameter tied to another is stored under that one's name, so the module that stores it must be
+selected too. `materialize` cannot be combined with `meta_init`, `bitsandbytesconfig` or `lora_cfg`, or with a
+`device_map` naming several devices or a placement strategy.
 
 ## Walkthrough: a sharded circuit-tracer composition from the CLI
 
