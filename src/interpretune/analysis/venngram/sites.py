@@ -113,6 +113,88 @@ def resolve_unit_sites(
         raise MisconfigurationException(f"cannot resolve the unit address {address!r}: {err}") from err
 
 
+def names_execution_site(address: Any, sets: Mapping[str, Any] | None = None) -> bool:
+    """Whether ``address`` names an execution site: a term that sets ``passes``, or a ``point`` the activation-
+    point vocabulary does not know (a looped model's ``state.active``), which only a component map's ``execution``
+    section can place. Such an address resolves with :func:`resolve_execution_sites`; any other with
+    :func:`resolve_sites`.
+
+    An address that does not parse is not an execution site here, so :func:`resolve_sites` refuses it with its reason.
+    """
+    address_mod, errors = _venngram("address"), _venngram("errors")
+    sets = dict(sets or {})
+    try:
+        expr = address_mod.parse(address)
+    except errors.AddressError:
+        return False
+
+    def walk(node: Any, stack: tuple[str, ...]) -> bool:
+        if isinstance(node, address_mod.Term):
+            if getattr(node, "passes", None) is not None:
+                return True
+            if node.point is None:
+                return False
+            try:
+                parse(node.point)
+            except UnknownPointError:
+                return True
+            return False
+        if isinstance(node, address_mod.Ref):
+            if node.name in stack or node.name not in sets:
+                return False
+            return walk(address_mod.parse(sets[node.name]), (*stack, node.name))
+        if isinstance(node, (address_mod.And, address_mod.Or)):
+            return any(walk(item, stack) for item in node.items)
+        if isinstance(node, address_mod.Minus):
+            return walk(node.left, stack) or walk(node.right, stack)
+        if isinstance(node, address_mod.Guarded):
+            return walk(node.expr, stack)
+        return False
+
+    return walk(expr, ())
+
+
+def resolve_execution_sites(
+    address: Any, component_map: Any, *, sets: Mapping[str, Any] | None = None
+) -> tuple[Any, ...]:
+    """Resolve an execution address with the component map's ``execution`` section (venngram's ``ExecutionMap``).
+
+    On a looped model one module runs several times in a forward, so an activation is a module, the index of the call
+    (counted among that module's own calls, from zero), the side of the call it is read from and the path to it there.
+    ``point:state.active & layers:15 & passes:3`` names the output of layer 15 on its third pass.
+
+    Args:
+        address: The address, in its string or mapping form.
+        component_map: The model's component map; its ``execution`` section places the sites.
+        sets: The address book's sets, for ``@<set>`` references.
+
+    Returns:
+        venngram ``ExecutionSite`` records in forward order, each with ``module`` (relative to the model the map
+        describes), ``call_index``, ``hook`` (``input`` or ``output``), ``path`` and ``visit``.
+
+    Raises:
+        MisconfigurationException: The map has no ``execution`` section, or the address does not resolve on it (a pass
+            a layer does not run, a point it does not place, an empty selection).
+    """
+    execution = getattr(component_map, "execution", None)
+    architecture = getattr(component_map, "architecture", type(component_map).__name__)
+    if execution is None:
+        raise MisconfigurationException(
+            f"the site address {address!r} names an execution site (a pass, or a point only an execution map places), "
+            f"and the component map for {architecture} has no `execution` section to place it"
+        )
+    errors = _venngram("errors")
+    try:
+        selected = tuple(execution.resolve(address, dict(sets or {})))
+    except (errors.AddressError, errors.AddressUnresolvable, ValueError, KeyError) as e:
+        raise MisconfigurationException(
+            f"cannot resolve the execution site address {address!r} on {architecture}: {e}"
+        ) from e
+    if not selected:
+        raise MisconfigurationException(f"the execution site address {address!r} selects no call on {architecture}")
+    return selected
+
+
 def _venngram(module: str) -> Any:
     try:
         return importlib.import_module(f"venngram.{module}")
@@ -234,6 +316,11 @@ class _SiteEvaluator:
 
     def _term(self, term: Any, universe: frozenset) -> frozenset:
         fields = set(term.set_fields())
+        if "passes" in fields:
+            raise self._refuse(
+                "`passes` binds one call of a module that runs several times in a forward, which only a component "
+                "map's execution section places (resolve_execution_sites); a hook-name site names every call"
+            )
         if fields - SITE_FIELDS - {"stack"}:
             raise self._refuse(
                 f"{sorted(fields - SITE_FIELDS - {'stack'})} have no site meaning here; a site term sets "
