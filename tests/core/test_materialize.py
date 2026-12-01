@@ -246,6 +246,11 @@ def test_ddp_trains_over_a_frozen_model_moving_only_trainable_tensors(tiny_llama
         assert (record["meta_params"] > 0) == (mode == "materialized")
         assert record["steer_moved"] > 0
         assert max(record["steer_diffs"]) < 1e-6 and max(record["thawed_diffs"]) < 1e-6
+        # a parameter attached after placement is neither managed nor hooked, so an optimizer holding it is refused
+        assert (
+            "without their gradients being synchronized" in record["late_refused"]
+            and ": late." in record["late_refused"]
+        )
         # per step: one all-reduce of the steering vector's gradient (FSDP2's) and one of the thawed weight's (its
         # hook); no gather, and an unsharded buffer for the steering vector alone
         assert set(record["calls"]) == {"all_reduce", "alloc_storage"}

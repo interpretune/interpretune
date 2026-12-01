@@ -575,6 +575,24 @@ class TestPlacementChecks:
         # the hook a later thaw relies on leaves the weight as frozen as it was
         assert not module[0].weight.requires_grad and module[1].weight.requires_grad
 
+    def test_a_parameter_nothing_synchronizes_is_refused_under_data_parallel_placements(self):
+        from interpretune.runners.distributed import _average_thawed_gradients, refuse_unsynchronized
+
+        module = nn.Sequential(nn.Linear(2, 2))
+        module.register_parameter("unloaded", nn.Parameter(torch.empty(2, device="meta")))
+        _average_thawed_gradients([module[0].bias])  # left out of FSDP2 at placement, so hooked
+        module.register_parameter("late", nn.Parameter(torch.zeros(3)))  # attached after placement
+        synchronized = torch.optim.AdamW([module[0].bias, module.unloaded])
+        loose = torch.optim.AdamW([module[0].bias, module.late, module[0].weight])
+        for placement in ("ddp", "fsdp2"):
+            run = DistributedRun(placement, rank=0, local_rank=0, world_size=2)
+            refuse_unsynchronized(module, [synchronized], run)
+            with pytest.raises(MisconfigurationException, match=f"placement '{placement}'.*: late, 0.weight\\."):
+                refuse_unsynchronized(module, [loose], run)
+        # under tp every rank sees the same batch, and without a run there is nothing to synchronize
+        refuse_unsynchronized(module, [loose], DistributedRun("tp", rank=0, local_rank=0, world_size=2))
+        refuse_unsynchronized(module, [loose], None)
+
     def test_plan_under_single_placement_is_refused(self):
         with pytest.raises(MisconfigurationException, match="but the placement is 'single'"):
             SessionRunnerCfg(module=MagicMock(), datamodule=MagicMock(), fsdp_plan={"class:Block": {}})

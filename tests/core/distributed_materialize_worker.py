@@ -136,8 +136,15 @@ def main() -> None:
 
     from transformers import AutoConfig, LlamaForCausalLM
 
-    from interpretune.runners.distributed import init_process_group, params_on_meta, place_module, resolve_placement
+    from interpretune.runners.distributed import (
+        init_process_group,
+        params_on_meta,
+        place_module,
+        refuse_unsynchronized,
+        resolve_placement,
+    )
     from interpretune.utils.materialize import load_materialized, materialized_parameters, refuse_unmaterialized
+    from interpretune.utils import MisconfigurationException
 
     run = resolve_placement("ddp")
     assert run is not None
@@ -173,6 +180,14 @@ def main() -> None:
         thawed.requires_grad_(True)
         out["thawed_type"], out["thawed_elements"] = type(thawed).__name__, thawed.numel()
         optimizer = torch.optim.AdamW([holder.steer, thawed], lr=1e-2)
+        refuse_unsynchronized(holder, [optimizer], run)  # FSDP2 manages one, the other's hook averages it
+        late = nn.Parameter(torch.zeros(4))  # attached after placement: nothing would synchronize it
+        holder.register_parameter("late", late)
+        try:
+            refuse_unsynchronized(holder, [torch.optim.AdamW([holder.steer, late])], run)
+        except MisconfigurationException as err:  # recorded for the test to match
+            out["late_refused"] = str(err)
+        del holder.late
         placed = []
         for _ in range(STEPS):
             optimizer.zero_grad()

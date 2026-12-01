@@ -272,7 +272,8 @@ the only collective a step makes is their gradient all-reduce, and the only unsh
 A weight left out that a later phase thaws averages its gradient across the ranks through its own hook, so the replicas
 stay one. An optimizer group can then hold plain and FSDP2-managed tensors, which torch's multi-tensor kernels refuse
 in one call, so every optimizer steps one tensor at a time (`foreach` off), and asking for `foreach` or `fused` is
-refused.
+refused. Under either data-parallel placement, an optimizer holding a parameter that is neither managed by FSDP2 nor
+given that hook (one attached after the runner placed the module) is refused, since each rank would train its own copy.
 
 What counts is the state when the module is placed, which is before its optimizers and any tuning scheduler are set
 up. finetuning-scheduler freezes the model when training starts, after placement, so the weights a schedule freezes

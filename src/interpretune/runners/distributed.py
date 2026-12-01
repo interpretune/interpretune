@@ -71,6 +71,8 @@ META_INIT_SOURCE = "_meta_init_source"
 # the attribute holding the local directory of safetensors files every rank reads its own shards from
 # (`HFFromPretrainedConfig.meta_init_load: dcp`)
 META_INIT_CHECKPOINT = "_meta_init_checkpoint"
+# set on a parameter FSDP2 leaves out whose gradient a hook averages across ranks (`_average_thawed_gradients`)
+_GRADIENT_AVERAGED = "_it_gradient_averaged"
 
 
 @dataclass
@@ -743,6 +745,7 @@ def _average_thawed_gradients(params: Sequence[torch.nn.Parameter]) -> None:
         trainable = param.requires_grad
         param.requires_grad_(True)  # a frozen tensor takes no hook, and keeps one it has
         param.register_hook(averaged)
+        setattr(param, _GRADIENT_AVERAGED, True)
         param.requires_grad_(trainable)
 
 
@@ -926,6 +929,39 @@ def step_per_tensor(optimizers: Iterable[Any], run: DistributedRun | None) -> No
                     )
             if "foreach" in group:
                 group["foreach"] = False
+
+
+def refuse_unsynchronized(module: torch.nn.Module, optimizers: Iterable[Any], run: DistributedRun | None) -> None:
+    """Refuse, under a data-parallel placement, an optimizer that would step a parameter nothing synchronizes
+    across ranks.
+
+    Each rank computes its gradients on its own share of the data, so a trained parameter must either be managed by
+    FSDP2 (a ``DTensor``, whose gradient it reduces) or carry the averaging hook a ``ddp`` placement gives the frozen
+    weights it leaves out, which a later phase may thaw. A parameter created after placement (an intervention attached
+    once the runner placed the module) has neither, and each rank would train its own copy of it with no error.
+    Weights on the meta device (unloaded by ``materialize``) cannot train, since their modules refuse calls, so they
+    pass.
+
+    Raises:
+        MisconfigurationException: An optimizer holds a parameter that is neither FSDP2-managed nor gradient-averaged.
+    """
+    if run is None or not run.data_parallel:
+        return
+    names = {id(param): name for name, param in module.named_parameters(remove_duplicate=False)}
+    loose = [
+        names.get(id(param), f"an unnamed {tuple(param.shape)} parameter")
+        for optimizer in optimizers
+        for group in optimizer.param_groups
+        for param in group["params"]
+        if type(param).__name__ != "DTensor" and not param.is_meta and not getattr(param, _GRADIENT_AVERAGED, False)
+    ]
+    if loose:
+        shown = ", ".join(loose[:5]) + (f" and {len(loose) - 5} more" if len(loose) > 5 else "")
+        raise MisconfigurationException(
+            f"Under placement '{run.placement}' these parameters would train without their gradients being synchronized"
+            f" across ranks, so each rank would train its own copy: {shown}. FSDP2 manages only parameters that existed"
+            " when the module was placed: attach them before the runner is built."
+        )
 
 
 def _offloads(kwargs: Mapping[str, Any] | None) -> bool:
