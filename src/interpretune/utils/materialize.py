@@ -84,7 +84,7 @@ def _checkpoint_keys(path: str) -> dict[str, list[str]]:
     index = os.path.join(path, "model.safetensors.index.json")
     single = os.path.join(path, "model.safetensors")
     if os.path.isfile(index):
-        with open(index) as f:
+        with open(index, encoding="utf-8") as f:
             weight_map = json.load(f)["weight_map"]
         by_file: dict[str, list[str]] = {}
         for key, file in weight_map.items():
