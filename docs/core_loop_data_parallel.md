@@ -306,8 +306,12 @@ refused. Under either data-parallel placement, an optimizer holding a parameter 
 given that hook (one attached after the runner placed the module) is refused, since each rank would train its own copy.
 
 What counts is the state when the module is placed, which is before its optimizers and any tuning scheduler are set
-up. finetuning-scheduler freezes the model when training starts, after placement, so the weights a schedule freezes
-stay managed and keep paying the copy; freeze them when the module is built to leave them out. Under HSDP
+up. finetuning-scheduler freezes the model when training starts, after placement, so `FTSCoreCallback` freezes
+beforehand what an explicit schedule's first phase leaves frozen (through the runner's `on_before_placement` callback
+hook), and those weights stay out; each later phase's thaw then averages through the hook above. The default schedule,
+and one a `tuning_scheduler_factory` builds, are known only once the tuning scheduler is set up, so the weights they
+freeze stay managed and keep paying the copy: pass the schedule, or freeze the weights when the module is built, to
+leave them out. Under HSDP
 (`fsdp_shard_size` above one) frozen weights stay managed, since sharding them within a replica is the memory the larger
 shard dimension was asked for, and so do those of a `meta_init` build, which is filled after sharding.
 

@@ -20,7 +20,8 @@ model frozen (its tensors are ``artifact``) and promotes it in the second phase.
 ``--memprof-fsdp`` profiles every training iteration with the memory profiler's ``FSDP2MemTracker``.
 
 Writes ``<out_dir>/<placement>_rank<rank>.json`` with the per-step training losses, the epoch metrics the callbacks saw,
-each rank's recorded device, the parameter types and FSDP units after placement, (phased) the final depth and the
+each rank's recorded device, the parameter types and FSDP units after placement, the parameters a data-parallel
+placement left out of FSDP2 (plain tensors), (phased) the final depth and the
 parameters trainable at the end, (latent) the latent model's parameters after training, or the placement's refusal, and
 (memprof) the path of the rank's FSDP2 memory report.
 """
@@ -327,6 +328,8 @@ def main() -> None:
     unit_policies = unit_settings(module) if args.fsdp_default_kwargs else {}
     probe_init = full_probe_params(module) if args.addressed else None
     split_params = sorted(n for n, p in module.named_parameters() if type(p).__name__ == "DTensor")
+    # under a data-parallel placement, the weights the placement left out of FSDP2 (plain tensors every rank holds)
+    plain_params = sorted(n for n, p in module.named_parameters() if type(p).__name__ != "DTensor")
     if fts is not None and not args.addressed:
         trainable = [n for n, p in module.named_parameters() if p.requires_grad]
         if args.transcoder_site:
@@ -347,6 +350,8 @@ def main() -> None:
         "fsdp_units": fsdp_units,
         "unit_settings": unit_policies,
         "split_params": split_params if args.placement == "tp" else [],
+        "plain_params": plain_params if args.placement in ("ddp", "fsdp2") else [],
+        "param_names": sorted(n for n, _ in module.named_parameters()),
     }
     if args.device_type == "cuda":
         record["peak_allocated_gb"] = torch.cuda.max_memory_allocated() / 2**30

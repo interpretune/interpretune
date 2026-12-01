@@ -1003,6 +1003,36 @@ def test_two_rank_tuning_by_venngram_address_matches_one_process(placement, extr
         for name, values in reference["probe_params"].items():
             assert record["probe_params"][name] == pytest.approx(values, rel=0, abs=1e-6), name
     assert "" in records[0]["fsdp_units"] and (placement == "ddp" or len(records[0]["fsdp_units"]) == 3)
+    # the schedule's first phase is resolved before placement, so under `ddp` every weight it leaves frozen stays out
+    # of FSDP2; the later phases thaw some of them (the latent model, the first block's attention), and the parity
+    # above holds only if those train as one replica through their averaging hooks
+    left_out = set(records[0]["plain_params"])
+    assert left_out == (set(records[0]["param_names"]) - ADDRESSED_EPOCHS[0] if placement == "ddp" else set())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="two gloo ranks under torch.distributed.run, on Linux only")
+@pytest.mark.skipif(not dist.is_available(), reason="torch.distributed is unavailable")
+@pytest.mark.skipif(not _FTS_AVAILABLE, reason="phased tuning and the schedule's addresses are finetuning-scheduler's")
+def test_two_rank_ddp_resume_across_thaws_of_left_out_weights_matches(addressed_reference, tmp_path):
+    """Resuming a ``ddp`` run whose schedule left its frozen weights out of FSDP2, from a checkpoint taken at the
+    first epoch's end, still matches one process: the resumed run thaws plain tensors in its later phases (and,
+    with ``promote``, promotes a frozen one first), and their optimizer state and values come back from the
+    checkpoint."""
+    attached, reference = addressed_reference
+    checkpoint_dir = tmp_path / "ckpt"
+    _launch("ddp", tmp_path, "--addressed", attached, "--out-name", "first",
+            "--save-checkpoint-dir", str(checkpoint_dir))  # fmt: skip
+    _launch("ddp", tmp_path, "--addressed", attached, "--out-name", "resumed",
+            "--resume-from", str(checkpoint_dir))  # fmt: skip
+    records = [json.loads((tmp_path / f"resumed_rank{rank}.json").read_text(encoding="utf-8")) for rank in range(2)]
+    rank_mean = [sum(step) / 2 for step in zip(*(record["losses"] for record in records))]
+    assert rank_mean == pytest.approx(reference["losses"][3:], rel=1e-5)
+    for record in records:
+        assert set(record["plain_params"]) == set(record["param_names"]) - ADDRESSED_EPOCHS[0]
+        assert [set(names) for names in record["trainable_by_epoch"]] == ADDRESSED_EPOCHS[1:]
+        assert record["depth"] == 2
+        for name, values in reference["probe_params"].items():
+            assert record["probe_params"][name] == pytest.approx(values, rel=0, abs=1e-6), name
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="two gloo ranks under torch.distributed.run, on Linux only")
