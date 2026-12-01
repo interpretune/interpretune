@@ -107,7 +107,9 @@ def _now() -> str:
 
 
 def _write_record(record: FitRecord) -> None:
-    (Path(record.output_dir) / "fit_record.json").write_text(json.dumps(asdict(record), indent=2) + "\n")
+    (Path(record.output_dir) / "fit_record.json").write_text(
+        json.dumps(asdict(record), indent=2) + "\n", encoding="utf-8"
+    )
 
 
 def dispatch_fits(
@@ -161,7 +163,7 @@ def _start(spec: FitSpec, record: FitRecord, free: list[str]) -> tuple[subproces
     out = Path(spec.output_dir)
     out.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, **spec.env, "CUDA_VISIBLE_DEVICES": ",".join(record.devices)}
-    log = open(out / "fit.log", "w")
+    log = open(out / "fit.log", "w", encoding="utf-8")
     record.start = _now()
     _write_record(record)
     return subprocess.Popen(list(spec.argv), env=env, stdout=log, stderr=subprocess.STDOUT), log
@@ -174,7 +176,7 @@ def load_fit_specs(path: str | Path) -> tuple[list[FitSpec], list[str] | None]:
     """
     import yaml
 
-    data = yaml.safe_load(Path(path).read_text())
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     if not isinstance(data, Mapping) or not isinstance(data.get("fits"), list):
         raise ValueError(f"{path} must hold a mapping with a `fits` list")
     unknown = set(data) - {"fits", "devices"}
