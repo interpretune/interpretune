@@ -324,6 +324,43 @@ transcoders are registered inside it). The transcoders must be loaded eagerly (`
 composition needs an `nnsight_cfg` without `device_map` or remote execution; `meta_init_load: dcp` is refused, since the
 transcoders are not in the model's checkpoint. Each of these is refused.
 
+## Loading only the layers a computation runs
+
+A run that starts mid-model (its input a stored activation at one layer, with the model frozen) executes only the
+layers after that point, the final norm and the head. `materialize` builds such a model: it names the modules to load
+with venngram addresses (`layers:13:` on a model with one block list, `module:<path>` for any module), and only their
+tensors are read from the checkpoint, onto the one device `device_map` names (the CPU without one). For Inkling 2 Mini's
+post-loop layers, final input, final norm and head (Inkling has a vision tower's block list beside the language
+model's, so `layers:` is ambiguous there and the modules are named by path):
+
+```yaml
+module_cfg:
+  init_args:
+    hf_from_pretrained_cfg:
+      init_args:
+        materialize: ["module:model.language_model.layers.18", "module:model.language_model.layers.19",
+                      "module:model.language_model.layers.20", "module:model.language_model.layers.21",
+                      "module:model.language_model.layers.22", "module:model.language_model.layers.23",
+                      "module:model.language_model.final_input", "module:model.language_model.norm", "module:lm_head"]
+        pretrained_kwargs:
+          device_map: cuda:0
+```
+
+The model is built on the meta device and is not truncated, so layer indices, the tunable view and site addresses keep
+their original numbering. The checkpoint is read through transformers' own conversion function, which applies the
+model's key renamings and weight converters (merging, splitting or dequantizing tensors) exactly as `from_pretrained`
+does, and is given only the keys whose converted name is a selected parameter, so no other tensor is read. A converter
+that builds one parameter from several stored tensors (an expert stack, a query kept outside its layer) reads all of
+them. `from_pretrained` itself is not used, because its last step allocates and initializes every parameter it did not
+load, which is the memory this avoids.
+
+Every other parameter stays on the meta device, and its module refuses to be called, naming itself and the
+`materialize` list, so a computation that reaches an unloaded module fails rather than computing on empty weights. A
+module is loaded whole: an address that selects only some of a module's own parameters is refused, as is one that
+selects nothing. A parameter tied to another is stored under that one's name, so the module that stores it must be
+selected too. `materialize` cannot be combined with `meta_init`, `bitsandbytesconfig` or `lora_cfg`, or with a
+`device_map` naming several devices or a placement strategy.
+
 ## Walkthrough: a sharded circuit-tracer composition from the CLI
 
 The `rte` component ships a run that puts the pieces above together: the RTE test loop of circuit-tracer over nnsight

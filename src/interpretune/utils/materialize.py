@@ -170,10 +170,14 @@ def load_materialized(
 
 
 def refuse_unmaterialized(model: torch.nn.Module, addresses: Sequence[str]) -> list[str]:
-    """Make every module that owns a parameter left on the meta device refuse to be called; return their paths."""
+    """Make each module that holds unloaded parameters refuse to be called, and return their paths: a module owning
+    a parameter left on the meta device, and a module all of whose parameters are on it (a whole unloaded layer),
+    so a call into an unloaded layer is refused at the layer, before its forward reads any argument."""
     refused = []
     for path, module in model.named_modules():
-        if any(p.is_meta for p in module.parameters(recurse=False)):
+        own = any(p.is_meta for p in module.parameters(recurse=False))
+        params = list(module.parameters())
+        if own or (params and all(p.is_meta for p in params)):
 
             def refuse(mod: torch.nn.Module, args: Any, *, _path: str = path) -> None:
                 raise MisconfigurationException(

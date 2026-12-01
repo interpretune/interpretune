@@ -164,8 +164,10 @@ def test_a_call_into_an_unloaded_module_is_refused(tiny_llama):
     part, _ = _build(model, path, SUFFIX)
     with pytest.raises(MisconfigurationException, match=r"`model.embed_tokens` was not materialized"):
         part(torch.tensor([[1, 2, 3]]))
-    with pytest.raises(MisconfigurationException, match=r"`model.layers.1.input_layernorm` was not materialized"):
-        part.model.layers[1](torch.zeros(1, 3, 32), position_embeddings=None)
+    with pytest.raises(MisconfigurationException, match=r"`model.layers.1` was not materialized"):
+        part.model.layers[1](torch.zeros(1, 3, 32))  # refused at the layer, before its forward reads an argument
+    with pytest.raises(MisconfigurationException, match=r"`model.layers.0.self_attn.q_proj` was not materialized"):
+        part.model.layers[0].self_attn.q_proj(torch.zeros(1, 3, 32))
 
 
 def test_selections_it_cannot_honour_are_refused(tiny_llama):
