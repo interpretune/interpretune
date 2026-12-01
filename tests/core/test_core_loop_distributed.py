@@ -540,6 +540,59 @@ class TestPlacementChecks:
         with pytest.raises(MisconfigurationException, match=f"`{kernel}=True` \\(defaults\\).*placement 'tp'"):
             step_per_tensor([optimizer], DistributedRun("tp", rank=0, local_rank=0, world_size=2))
 
+    def test_ddp_with_weights_left_out_of_fsdp2_steps_one_tensor_at_a_time(self):
+        # a frozen weight left out of FSDP2 and thawed later is a plain tensor in a group of DTensors
+        run = DistributedRun("ddp", rank=0, local_rank=0, world_size=2, plain_params=True)
+        optimizer = torch.optim.AdamW(nn.Linear(2, 2).parameters())
+        step_per_tensor([optimizer], run)
+        assert optimizer.defaults["foreach"] is False and optimizer.param_groups[0]["foreach"] is False
+        with pytest.raises(MisconfigurationException, match="placement 'ddp'.*FSDP2-managed"):
+            step_per_tensor([torch.optim.AdamW(nn.Linear(2, 2).parameters(), fused=True)], run)
+        untouched = torch.optim.AdamW(nn.Linear(2, 2).parameters())
+        step_per_tensor([untouched], DistributedRun("ddp", rank=0, local_rank=0, world_size=2))
+        assert untouched.defaults["foreach"] is None
+
+    @pytest.mark.parametrize(
+        "placement, shard_size, on_meta, expected",
+        [
+            ("ddp", 1, False, {"0.weight", "unloaded"}),  # one rank per replica: frozen weights stay out
+            ("ddp", 2, False, {"unloaded"}),  # HSDP: frozen weights stay sharded within a replica
+            ("ddp", 1, True, {"unloaded"}),  # a meta-init build is filled through FSDP2's managed tensors
+            ("fsdp2", 1, False, set()),
+        ],
+        ids=["replicas", "hsdp", "meta-init", "fsdp2"],
+    )
+    def test_ddp_leaves_frozen_and_unloaded_weights_out_of_fsdp2(self, placement, shard_size, on_meta, expected):
+        from interpretune.runners.distributed import _left_out_of_fsdp
+
+        module = nn.Sequential(nn.Linear(2, 2), nn.Linear(2, 2))
+        module[0].weight.requires_grad_(False)
+        module.register_parameter("unloaded", nn.Parameter(torch.empty(2, device="meta")))
+        run = DistributedRun(placement, rank=0, local_rank=0, world_size=4, shard_size=shard_size)
+        names = {id(p): n for n, p in module.named_parameters()}
+        left_out = _left_out_of_fsdp(module, run, {id(module.unloaded)}, on_meta)
+        assert {names[id(p)] for p in left_out} == expected
+        # the hook a later thaw relies on leaves the weight as frozen as it was
+        assert not module[0].weight.requires_grad and module[1].weight.requires_grad
+
+    def test_a_parameter_nothing_synchronizes_is_refused_under_data_parallel_placements(self):
+        from interpretune.runners.distributed import _average_thawed_gradients, refuse_unsynchronized
+
+        module = nn.Sequential(nn.Linear(2, 2))
+        module.register_parameter("unloaded", nn.Parameter(torch.empty(2, device="meta")))
+        _average_thawed_gradients([module[0].bias])  # left out of FSDP2 at placement, so hooked
+        module.register_parameter("late", nn.Parameter(torch.zeros(3)))  # attached after placement
+        synchronized = torch.optim.AdamW([module[0].bias, module.unloaded])
+        loose = torch.optim.AdamW([module[0].bias, module.late, module[0].weight])
+        for placement in ("ddp", "fsdp2"):
+            run = DistributedRun(placement, rank=0, local_rank=0, world_size=2)
+            refuse_unsynchronized(module, [synchronized], run)
+            with pytest.raises(MisconfigurationException, match=f"placement '{placement}'.*: late, 0.weight\\."):
+                refuse_unsynchronized(module, [loose], run)
+        # under tp every rank sees the same batch, and without a run there is nothing to synchronize
+        refuse_unsynchronized(module, [loose], DistributedRun("tp", rank=0, local_rank=0, world_size=2))
+        refuse_unsynchronized(module, [loose], None)
+
     def test_plan_under_single_placement_is_refused(self):
         with pytest.raises(MisconfigurationException, match="but the placement is 'single'"):
             SessionRunnerCfg(module=MagicMock(), datamodule=MagicMock(), fsdp_plan={"class:Block": {}})
@@ -855,6 +908,36 @@ def test_two_rank_tuning_by_venngram_address_matches_one_process(placement, extr
         for name, values in reference["probe_params"].items():
             assert record["probe_params"][name] == pytest.approx(values, rel=0, abs=1e-6), name
     assert "" in records[0]["fsdp_units"] and (placement == "ddp" or len(records[0]["fsdp_units"]) == 3)
+    # the schedule's first phase is resolved before placement, so under `ddp` every weight it leaves frozen stays out
+    # of FSDP2; the later phases thaw some of them (the latent model, the first block's attention), and the parity
+    # above holds only if those train as one replica through their averaging hooks
+    left_out = set(records[0]["plain_params"])
+    assert left_out == (set(records[0]["param_names"]) - ADDRESSED_EPOCHS[0] if placement == "ddp" else set())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="two gloo ranks under torch.distributed.run, on Linux only")
+@pytest.mark.skipif(not dist.is_available(), reason="torch.distributed is unavailable")
+@pytest.mark.skipif(not _FTS_AVAILABLE, reason="phased tuning and the schedule's addresses are finetuning-scheduler's")
+def test_two_rank_ddp_resume_across_thaws_of_left_out_weights_matches(addressed_reference, tmp_path):
+    """Resuming a ``ddp`` run whose schedule left its frozen weights out of FSDP2, from a checkpoint taken at the
+    first epoch's end, still matches one process: the resumed run thaws plain tensors in its later phases (and,
+    with ``promote``, promotes a frozen one first), and their optimizer state and values come back from the
+    checkpoint."""
+    attached, reference = addressed_reference
+    checkpoint_dir = tmp_path / "ckpt"
+    _launch("ddp", tmp_path, "--addressed", attached, "--out-name", "first",
+            "--save-checkpoint-dir", str(checkpoint_dir))  # fmt: skip
+    _launch("ddp", tmp_path, "--addressed", attached, "--out-name", "resumed",
+            "--resume-from", str(checkpoint_dir))  # fmt: skip
+    records = [json.loads((tmp_path / f"resumed_rank{rank}.json").read_text(encoding="utf-8")) for rank in range(2)]
+    rank_mean = [sum(step) / 2 for step in zip(*(record["losses"] for record in records))]
+    assert rank_mean == pytest.approx(reference["losses"][3:], rel=1e-5)
+    for record in records:
+        assert set(record["plain_params"]) == set(record["param_names"]) - ADDRESSED_EPOCHS[0]
+        assert [set(names) for names in record["trainable_by_epoch"]] == ADDRESSED_EPOCHS[1:]
+        assert record["depth"] == 2
+        for name, values in reference["probe_params"].items():
+            assert record["probe_params"][name] == pytest.approx(values, rel=0, abs=1e-6), name
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="two gloo ranks under torch.distributed.run, on Linux only")

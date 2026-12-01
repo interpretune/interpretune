@@ -123,8 +123,14 @@ class HFFromPretrainedConfig(ITSerializableCfg):
     # own shards of the checkpoint's safetensors files with distributed checkpointing, so no host holds the whole model;
     # it handles key renames but refuses a model whose checkpoint needs transformers' weight converters.
     meta_init_load: str = "rank0"
+    # Venngram addresses of the only modules to build (`layers:13:`, `module:lm_head`): only their tensors are read from
+    # the checkpoint, onto the one device `pretrained_kwargs.device_map` names (the CPU without one). Every other
+    # parameter stays on the meta device and its module refuses to be called (`interpretune.utils.materialize`).
+    materialize: list[str] = field(default_factory=list)
 
     def __post_init__(self):
+        if self.materialize:
+            self._check_materialize()
         if self.pretrained_kwargs.get("token", None):
             del self.pretrained_kwargs["token"]
         if self.meta_init_load not in ("rank0", "dcp"):
@@ -144,6 +150,30 @@ class HFFromPretrainedConfig(ITSerializableCfg):
                 "`meta_init_load: dcp` reads every value from the checkpoint's files, which hold no LoRA adapters, so"
                 " it cannot initialize `lora_cfg`'s. Use `meta_init_load: rank0`, which wraps rank 0's copy with the"
                 " same adapters and loads them with the base."
+            )
+
+    def _check_materialize(self) -> None:
+        """Refuse what a `materialize` build cannot honour: another meta build, quantization or adapters, and a
+        `device_map` naming more than one device (the materialized modules load onto one)."""
+        clash = [
+            k
+            for k, on in (
+                ("meta_init", self.meta_init),
+                ("bitsandbytesconfig", self.bitsandbytesconfig),
+                ("lora_cfg", self.lora_cfg),
+            )
+            if on
+        ]
+        if clash:
+            raise MisconfigurationException(
+                "`materialize` builds the model on the meta device and loads only the selected modules onto one"
+                f" device; it cannot be combined with {', '.join(f'`{k}`' for k in clash)}."
+            )
+        device_map = self.pretrained_kwargs.get("device_map")
+        if isinstance(device_map, dict) or device_map in ("auto", "balanced", "balanced_low_0", "sequential"):
+            raise MisconfigurationException(
+                f"`materialize` loads the selected modules onto one device, so `pretrained_kwargs.device_map` must name"
+                f" one (`cuda:0`, `cpu`, a GPU index) or be unset, not {device_map!r}."
             )
 
     def _dtype_serde(self) -> torch.dtype | None:

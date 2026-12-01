@@ -607,6 +607,8 @@ class HFFromPretrainedMixin:
                 self.it_cfg.model_class = _import_class(
                     self.it_cfg.hf_from_pretrained_cfg.default_head
                 )  # mixin provides it_cfg
+            if self.hf_cfg.materialize:
+                return self._hf_materialized_model_init(cust_config, access_token)
             if self.hf_cfg.meta_init:
                 return self._hf_meta_model_init(cust_config, access_token)
             # checked here, not when the config is built: an adapter may still rewrite the map before the load (the
@@ -649,6 +651,32 @@ class HFFromPretrainedMixin:
             kwargs["device_map"] = "cpu"
             source = model_class.from_pretrained(**kwargs, config=cust_config, token=access_token)
             object.__setattr__(self, META_INIT_SOURCE, source)
+        return model
+
+    def _hf_materialized_model_init(self, cust_config: PretrainedConfig, access_token: str | None) -> PreTrainedModel:
+        """The model with only ``materialize``'s modules loaded, onto the one device ``device_map`` names (the CPU
+        without one), and every other parameter on the meta device, its module refusing calls (see
+        :mod:`interpretune.utils.materialize`)."""
+        from interpretune.runners.distributed import params_on_meta
+        from interpretune.utils.materialize import load_materialized, materialized_parameters, refuse_unmaterialized
+
+        assert self.hf_cfg is not None, "hf_cfg should be set when calling _hf_materialized_model_init"
+        kwargs = dict(self.hf_cfg.pretrained_kwargs)
+        device_map = kwargs.get("device_map")
+        if device_map is not None:
+            check_gpu_device_map(device_map, field="pretrained_kwargs.device_map")
+        device = torch.device(f"cuda:{device_map}" if isinstance(device_map, int) else (device_map or "cpu"))
+        model_class = self.it_cfg.model_class  # mixin provides it_cfg
+        dtype = {"dtype": kwargs["dtype"]} if kwargs.get("dtype") is not None else {}
+        build = model_class.from_config if hasattr(model_class, "from_config") else model_class._from_config
+        with params_on_meta():
+            model = build(cust_config, **dtype)
+        model.eval()  # as `from_pretrained` returns it
+        names = materialized_parameters(model, self.hf_cfg.materialize)
+        load_materialized(model, self._hf_checkpoint_dir(kwargs, access_token), names, device, model.dtype)
+        refuse_unmaterialized(model, self.hf_cfg.materialize)
+        if (state := getattr(self, "_it_state", None)) is not None:
+            state._device = device  # `model.device` reads the first parameter, which may be on the meta device
         return model
 
     @staticmethod
