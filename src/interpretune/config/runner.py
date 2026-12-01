@@ -216,12 +216,14 @@ class SessionRunnerCfg:
     fsdp_shard_size: int = 1
     # the layers 'tp' splits across ranks, in finetuning-scheduler's tensor-parallel plan grammar
     # (`finetuning_scheduler.strategies.plan.parallelize_model`): the same keys as `fsdp_plan`, each mapped to a
-    # parallel style (`{'style': 'colwise'}`, `'rowwise'`, `'sequence'`, `'prepare_input'`, ...) and its layouts.
-    # Refused under any other placement. Under 'tp' without one, the module's own default is used: a Hugging Face
-    # model's declared plan (its decoder layers split the Megatron way) on the core and nnsight paths; TransformerLens
-    # has none. Activations inside a split layer are `DTensor`s: edit them elementwise, since PyTorch drops a slice
-    # assignment along a `DTensor`'s sharded dimension without an error (an nnsight edit like `x[..., :8] = 0` inside a
-    # split MLP computes the unedited model). Activations between layers are whole tensors and edit as usual
+    # parallel style (`{'style': 'colwise'}`, `'rowwise'`, `'sequence'`, `'prepare_input'`, ...) and its layouts, plus
+    # interpretune's `'expert_tp'`, which splits a mixture-of-experts module's stacked expert weights (key it with a
+    # trailing `$`: an experts module has children). Refused under any other placement. Under 'tp' without one, the
+    # module's own default is used: a Hugging Face model's declared plan (its decoder layers split the Megatron way,
+    # its experts by `'expert_tp'`) on the core and nnsight paths; TransformerLens has none. Activations inside a split
+    # layer are `DTensor`s: edit them elementwise, since PyTorch drops a slice assignment along a `DTensor`'s sharded
+    # dimension without an error (an nnsight edit like `x[..., :8] = 0` inside a split MLP computes the unedited
+    # model). Activations between layers are whole tensors and edit as usual
     tp_plan: Mapping[str, Mapping[str, Any]] | None = None
     # under 'tp', shard the latent models the plan leaves whole (a circuit-tracer composition's transcoders, attached
     # latent models) across the ranks as FSDP2 storage, each gathered whole around every call that reads it, rather
