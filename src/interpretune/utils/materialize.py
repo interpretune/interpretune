@@ -28,6 +28,9 @@ from interpretune.utils.exceptions import MisconfigurationException
 
 # the safetensors opener, a module attribute so a test can count the tensors a load reads
 _safe_open: Any = None
+# set on each module that refuses calls (its weights were not loaded), and on each parameter read from the checkpoint
+UNMATERIALIZED = "_it_unmaterialized"
+FROM_CHECKPOINT = "_it_from_checkpoint"
 
 
 def _opener() -> Any:
@@ -163,6 +166,9 @@ def load_materialized(
             f" {'; '.join(problems)}."
             " A parameter tied to another is stored under that one's name: materialize the module that stores it too."
         )
+    for name, param in model.named_parameters():
+        if name in names:
+            setattr(param, FROM_CHECKPOINT, True)  # every rank reads the same values, so a placement need not send them
     for module in model.modules():
         for name, buf in module._buffers.items():
             if buf is not None and buf.device != device:
@@ -186,5 +192,20 @@ def refuse_unmaterialized(model: torch.nn.Module, addresses: Sequence[str]) -> l
                 )
 
             module.register_forward_pre_hook(refuse)
+            setattr(module, UNMATERIALIZED, True)
             refused.append(path)
     return refused
+
+
+def unloaded_parameters(module: torch.nn.Module) -> list[torch.nn.Parameter]:
+    """The parameters a ``materialize`` build left on the meta device: those owned by modules that refuse calls.
+
+    A placement leaves them where they are, since no computation reads them.
+    """
+    return [
+        p
+        for m in module.modules()
+        if getattr(m, UNMATERIALIZED, False)
+        for p in m.parameters(recurse=False)
+        if p.is_meta
+    ]

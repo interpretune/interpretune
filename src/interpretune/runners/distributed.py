@@ -628,8 +628,14 @@ def place_module(
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.fsdp import fully_shard
 
-    on_meta = meta_built(module)
-    local = [str(rank_device(run))] if on_meta else sorted({str(param.device) for param in module.parameters()})
+    from interpretune.utils.materialize import FROM_CHECKPOINT, unloaded_parameters
+
+    unloaded = {id(param) for param in unloaded_parameters(module)}
+    if unloaded:
+        _refuse_materialized_placement(run, fsdp_plan, fsdp_default_kwargs)
+    on_meta = False if unloaded else meta_built(module)
+    held = [param for param in module.parameters() if id(param) not in unloaded]
+    local = [str(rank_device(run))] if on_meta else sorted({str(param.device) for param in held})
     per_rank: list[Any] = [None] * run.world_size
     dist.all_gather_object(per_rank, local)
     run.devices = _check_devices(per_rank, run.placement)
@@ -644,8 +650,10 @@ def place_module(
     units = _resolve_plan(module, fsdp_plan, fsdp_default_kwargs, run.placement)
     if not on_meta:
         with torch.no_grad():
-            for tensor in [*module.parameters(), *module.buffers()]:
-                dist.broadcast(tensor, src=0)
+            for tensor in [*held, *module.buffers()]:
+                # a `materialize` build read these from the same checkpoint files on every rank
+                if not getattr(tensor, FROM_CHECKPOINT, False):
+                    dist.broadcast(tensor, src=0)
     # copied before sharding, which replaces the parameters and, for a meta-built module, discards their values
     kept_params = {n: p.detach().clone() for n, p in _beside_load_target(module).items()} if on_meta else {}
     device_type = torch.device(run.devices[run.rank]).type
@@ -662,6 +670,13 @@ def place_module(
             shard_model(module, mesh, units, default_kwargs=fsdp_default_kwargs)
         except FTSConfigurationError as err:
             raise MisconfigurationException(str(err)) from err
+    elif unloaded:
+        # FSDP2 manages only the trainable tensors: weights a `materialize` build left unloaded, and the frozen ones it
+        # loaded, stay out of it on every rank, so no step gathers or reduces them
+        frozen = [param for param in held if getattr(param, FROM_CHECKPOINT, False) and not param.requires_grad]
+        _average_thawed_gradients(frozen)
+        ignored = {param for param in module.parameters() if id(param) in unloaded} | set(frozen)
+        fully_shard(module, mesh=mesh, ignored_params=ignored)
     else:
         fully_shard(module, mesh=mesh)
     run.mesh = mesh
@@ -669,6 +684,43 @@ def place_module(
     if on_meta:
         _fill_meta_built(module, run, kept_params, _meta_offloads(units, fsdp_default_kwargs))
     _refresh_tensor_references(module)
+
+
+def _refuse_materialized_placement(
+    run: DistributedRun, fsdp_plan: Mapping[str, Any] | None, fsdp_default_kwargs: Mapping[str, Any] | None
+) -> None:
+    """Refuse placing a ``materialize`` build other than as ``ddp`` with one FSDP2 unit: its unloaded weights are
+    on the meta device, which neither a split nor a shard of them could fill."""
+    if run.placement != "ddp":
+        raise MisconfigurationException(
+            f"A model built with `materialize` is placed with 'single' or 'ddp', not '{run.placement}': its unloaded"
+            " modules hold no weights to shard or split."
+        )
+    if fsdp_plan or fsdp_default_kwargs:
+        raise MisconfigurationException(
+            "Under 'ddp', a model built with `materialize` is one FSDP2 unit managing only its trainable tensors (its"
+            " frozen and unloaded weights stay out of FSDP2), so `fsdp_plan` and `fsdp_default_kwargs` do not apply."
+        )
+
+
+def _average_thawed_gradients(params: Sequence[torch.nn.Parameter]) -> None:
+    """Average across ranks the gradient of each of ``params`` (frozen weights FSDP2 leaves out), for a schedule that
+    thaws one later: FSDP2 would never reduce it, and the ranks' replicas would train apart with no error.
+
+    The hook is on the gradient of each backward pass, as :func:`_sum_partial_gradients`'s is.
+    """
+    import torch.distributed as dist
+
+    def averaged(grad: torch.Tensor) -> torch.Tensor:
+        total = grad.clone()  # a hook must not change the gradient it is given
+        dist.all_reduce(total)  # gloo has no average, so sum and divide
+        return total / dist.get_world_size()
+
+    for param in params:
+        trainable = param.requires_grad
+        param.requires_grad_(True)  # a frozen tensor takes no hook, and keeps one it has
+        param.register_hook(averaged)
+        param.requires_grad_(trainable)
 
 
 def _partial_gradient_params(module: torch.nn.Module, styles: Mapping[str, Any]) -> dict[str, torch.nn.Parameter]:

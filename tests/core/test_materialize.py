@@ -7,6 +7,11 @@ match the whole model's exactly.
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -208,3 +213,53 @@ def test_the_module_init_builds_loads_and_records_the_device(tiny_llama):
     assert stub._it_state._device == torch.device("cpu")
     assert built.model.embed_tokens.weight.is_meta and not built.lm_head.weight.is_meta
     assert torch.equal(built.lm_head.weight, model.lm_head.weight)
+
+
+WORKER = Path(__file__).parent / "distributed_materialize_worker.py"
+
+
+def _launch(checkpoint, out_dir, mode: str) -> list[dict]:
+    out_dir.mkdir(exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if k not in ("WORLD_SIZE", "RANK", "LOCAL_RANK")}
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    worker = [str(WORKER), "--checkpoint", str(checkpoint), "--out-dir", str(out_dir), "--mode", mode]
+    cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", "2", *worker]
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
+    assert proc.returncode == 0, f"ddp run failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
+    return [json.loads((out_dir / f"rank{rank}.json").read_text(encoding="utf-8")) for rank in range(2)]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="two gloo ranks under torch.distributed.run, on Linux only")
+@pytest.mark.skipif(not torch.distributed.is_available(), reason="torch.distributed is unavailable")
+def test_ddp_trains_over_a_materialized_model_moving_only_trainable_tensors(tiny_llama, tmp_path):
+    """Two ranks training a steering vector (and a frozen weight thawed after placement) over a materialized model
+    match one process on both inputs step for step.
+
+    Unloaded weights stay on the meta device and frozen ones out of FSDP2, so the collectives move only the trainable
+    tensors, where the same model placed whole gathers its frozen weights on every pass.
+    """
+    _, path = tiny_llama
+    steps = 3  # the worker's STEPS
+    for record in _launch(path, tmp_path / "materialized", "materialized"):
+        assert record["steer_type"] == "DTensor" and record["thawed_type"] == "Parameter" and record["meta_params"] > 0
+        assert record["steer_moved"] > 0
+        assert max(record["steer_diffs"]) < 1e-6 and max(record["thawed_diffs"]) < 1e-6
+        # per step: one all-reduce of the steering vector's gradient (FSDP2's) and one of the thawed weight's (its
+        # hook); no gather, and an unsharded buffer for the steering vector alone
+        assert set(record["calls"]) == {"all_reduce", "alloc_storage"}
+        assert record["elements"]["all_reduce"] == steps * (record["steer_elements"] + record["thawed_elements"])
+        assert record["elements"]["alloc_storage"] == steps * record["steer_elements"]
+    for record in _launch(path, tmp_path / "whole", "whole"):
+        # the instrument's positive control: placed whole, every frozen weight gets an unsharded buffer each pass
+        assert record["elements"]["alloc_storage"] >= record["frozen_elements"] > 0
+
+
+def test_placements_other_than_one_ddp_unit_are_refused():
+    from interpretune.runners.distributed import DistributedRun, _refuse_materialized_placement
+
+    _refuse_materialized_placement(DistributedRun("ddp", rank=0, local_rank=0, world_size=2), None, None)
+    for placement in ("fsdp2", "tp"):
+        with pytest.raises(MisconfigurationException, match=f"not '{placement}'"):
+            _refuse_materialized_placement(DistributedRun(placement, rank=0, local_rank=0, world_size=2), None, None)
+    with pytest.raises(MisconfigurationException, match="`fsdp_plan` and `fsdp_default_kwargs` do not apply"):
+        _refuse_materialized_placement(DistributedRun("ddp", rank=0, local_rank=0, world_size=2), {"x": {}}, None)
