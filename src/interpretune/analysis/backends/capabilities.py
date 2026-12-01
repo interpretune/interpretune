@@ -202,6 +202,19 @@ class InterventionSupport:
     values: frozenset[str] = frozenset(VALUE_SOURCES)
     bases: frozenset[str] | None = None
     of: frozenset[str] = frozenset({"value"})
+    row_positions: bool = False
+    """Whether a ``positions``-scoped payload may give one position per batch row
+    (``InterventionSpec.row_positions``) rather than one position list for every row.
+
+    Declaring the ``positions`` scope does not imply it: a provider that
+    reads ``positions`` would otherwise see none and edit a different position set.
+    """
+    passes: bool = False
+    """Whether a hook can be bound to one call of a module that runs several times in a forward (one pass of a
+    looped layer, :mod:`interpretune.analysis.venngram.sites`).
+
+    Without it a hook edits every call, so a pass-bound payload is refused by name.
+    """
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "position_scopes", frozenset(PositionScope(s) for s in self.position_scopes))
@@ -259,7 +272,11 @@ class InterventionSupport:
 
     @classmethod
     def every(
-        cls, *, targets: Mapping[str, Any] | None = None, of: frozenset[str] = frozenset({"value"})
+        cls,
+        *,
+        targets: Mapping[str, Any] | None = None,
+        of: frozenset[str] = frozenset({"value"}),
+        passes: bool = False,
     ) -> InterventionSupport:
         """Every op and every hook scope: for a backend whose hook can compute its edit from the activation it sees,
         during the pass.
@@ -270,13 +287,17 @@ class InterventionSupport:
         after it was built. ``targets`` defaults to every target with no detail: a hook reaches a whole activation, any
         of its units, and an attached latent model's features at its sub-hook. ``of`` adds ``grad`` for a provider that
         also applies its ops to the gradient during a backward pass (``bwd_w_intervention``). It is never implied: what
-        a forward hook can reach says nothing about the backward pass.
+        a forward hook can reach says nothing about the backward pass. ``passes`` says whether its hooks can be bound to
+        one call of a module that runs several times in a forward; it is the provider's to declare, since a hook that
+        fires on every call is still a hook.
         """
         return cls(
             every_registered_op=True,
             position_scopes=PositionScope.hook_scopes(),
             targets=dict.fromkeys(INTERVENTION_TARGETS) if targets is None else targets,
             of=of,
+            row_positions=True,
+            passes=passes,
         )
 
 

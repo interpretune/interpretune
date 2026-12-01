@@ -90,6 +90,12 @@ class InterventionSpec(NamedTuple):
             flag is explicit rather than inferred from the shape, because a span op's operand already carries a
             leading axis (``(n_positions, k, d)``), which no shape test can tell apart from a batch axis. A batch
             axis that does not match the batch is refused by name. Other scopes require ``False``.
+        row_positions: With ``position_scope="positions"`` and no ``positions``, one absolute, zero-based index into
+            the padded sequence per batch row: row $i$ is edited at ``row_positions[i]`` alone, with the one operand
+            (shaped as a ``last_token`` operand). This is the scope for an edit read back at a position that differs
+            from prompt to prompt (a run-on readout's read position), and it is the one position scope
+            :func:`apply_op`, the differentiable path, honours. A length that does not match the batch is refused by
+            name. Other scopes require ``None``.
         use_intervention_tensor_as_basis: Controls which vector defines the projection basis in
             ``"project"`` mode. ``True`` means project the current hook input onto the span of
             ``intervention_tensor``. ``False`` means project ``intervention_tensor`` onto the
@@ -116,6 +122,7 @@ class InterventionSpec(NamedTuple):
     positions: tuple[int, ...] | None = None
     params: Mapping[str, Any] | None = None
     operand_per_row: bool = False
+    row_positions: tuple[int, ...] | None = None
 
 
 InterventionValue: TypeAlias = Any
@@ -331,6 +338,11 @@ def _validate_intervention_spec(
 ) -> InterventionSpec:
     tensor = torch.as_tensor(spec.intervention_tensor)
     op = normalize_op(spec.op)
+    if (row_positions := _row_positions(spec)) is not None:
+        checked = _validate_intervention_spec(
+            spec._replace(position_scope=PositionScope.LAST_TOKEN, row_positions=None), target_shape, hook_name
+        )
+        return checked._replace(position_scope=PositionScope.POSITIONS, row_positions=row_positions)
     positions = _explicit_positions(spec)
     if positions is not None:
         per_row = bool(spec.operand_per_row)
@@ -570,6 +582,7 @@ def _shared_spec_fields(value: Mapping[str, Any], *, default_op: str, default_sc
         "unit_indices": None if value.get("unit_indices") is None else tuple(value["unit_indices"]),
         "positions": value.get("positions"),
         "operand_per_row": bool(value.get("operand_per_row", False)),
+        "row_positions": None if value.get("row_positions") is None else tuple(value["row_positions"]),
     }
 
 
@@ -1053,6 +1066,10 @@ def apply_intervention(
     ``spec.use_intervention_tensor_as_basis`` is ``False`` the direction is reversed.
     """
     scope = normalize_position_scope(spec.position_scope)
+    if (rows := _row_positions(spec)) is not None:
+        index = _row_position_index(value, rows)
+        value[index] = _apply_op_to_region(value[index], spec)
+        return value
     positions = _explicit_positions(spec)
     if positions is not None:
         spec = _validate_intervention_spec(spec, get_intervention_target_shape(value), "position-set intervention")
@@ -1100,6 +1117,10 @@ def _explicit_positions(spec: InterventionSpec) -> tuple[int, ...] | None:
             raise ValueError("positions is only valid with position_scope='positions'")
         if spec.operand_per_row:
             raise ValueError("operand_per_row is only valid with position_scope='positions'")
+        if spec.row_positions is not None:
+            raise ValueError("row_positions is only valid with position_scope='positions'")
+        return None
+    if spec.row_positions is not None:
         return None
     positions = spec.positions
     if not isinstance(positions, Sequence) or isinstance(positions, (str, bytes)) or not positions:
@@ -1112,18 +1133,59 @@ def _explicit_positions(spec: InterventionSpec) -> tuple[int, ...] | None:
     return normalized
 
 
+def _row_positions(spec: InterventionSpec) -> tuple[int, ...] | None:
+    """Validate ``row_positions`` (one non-negative index per batch row) and the fields it excludes, or
+    ``None``."""
+    if spec.row_positions is None:
+        return None
+    if normalize_position_scope(spec.position_scope) != PositionScope.POSITIONS:
+        raise ValueError("row_positions is only valid with position_scope='positions'")
+    rows = spec.row_positions
+    if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)) or not rows:
+        raise ValueError("row_positions must be a nonempty sequence with one position index per batch row")
+    if any(isinstance(p, bool) or not isinstance(p, Integral) or p < 0 for p in rows):
+        raise ValueError(f"row_positions must be non-negative integer indices, got {rows!r}")
+    if spec.positions is not None or spec.operand_per_row:
+        raise ValueError(
+            "row_positions names one position per row and takes one operand: it excludes positions and operand_per_row"
+        )
+    return tuple(int(p) for p in rows)
+
+
+def _row_position_index(value: torch.Tensor, rows: tuple[int, ...]) -> tuple[torch.Tensor, torch.Tensor]:
+    """The ``(row, position)`` index tensors selecting each batch row's one position, checked against ``value``."""
+    if value.ndim < 2:
+        raise ValueError(f"row_positions needs a (batch, sequence, ...) activation, got shape {tuple(value.shape)}")
+    if len(rows) != value.shape[0]:
+        raise ValueError(
+            f"row_positions has {len(rows)} entries but the batch has {value.shape[0]} rows; give one position per row"
+        )
+    if any(p >= value.shape[1] for p in rows):
+        raise ValueError(f"row_positions {rows} exceed sequence length {value.shape[1]}")
+    batch = torch.arange(len(rows), device=value.device)
+    return batch, torch.tensor(rows, device=value.device, dtype=torch.long)
+
+
 def apply_op(value: torch.Tensor, spec: InterventionSpec) -> torch.Tensor:
     """Apply ``spec``'s op at every position of ``value``, returning a new tensor and leaving ``value`` untouched.
 
     The out-of-place counterpart of :func:`apply_intervention`, for an op whose operand has parameters (a trainable
     intervention, :mod:`interpretune.tuning.interventions`): the result is differentiable in both ``value`` and
-    ``spec.intervention_tensor``. It edits every position (every row over the axes the operand does not span), so a
-    spec scoped to ``last_token`` is refused: inside a hook the final real token under left padding is not known.
+    ``spec.intervention_tensor``. It edits every position (every row over the axes the operand does not span), or,
+    under ``row_positions``, each batch row at its one listed position, leaving every other position's value and
+    gradient as they were. A spec scoped to ``last_token`` is refused: inside a hook the final real token under left
+    padding is not known, and the caller who knows it passes it as ``row_positions``. So is a ``positions`` list,
+    whose one-operand-per-position layout this path does not take.
     """
+    if (rows := _row_positions(spec)) is not None:
+        index = _row_position_index(value, rows)
+        region = value[index]
+        edited = apply_op(region, spec._replace(position_scope=PositionScope.ALL_POSITIONS, row_positions=None))
+        return value.index_put(index, edited)
     if normalize_position_scope(spec.position_scope) is not PositionScope.ALL_POSITIONS:
         raise ValueError(
-            f"apply_op edits every position; a spec scoped to {spec.position_scope!r} needs `apply_intervention`, "
-            "which knows the final real token"
+            f"apply_op edits every position, or one position per row under `row_positions`; a spec scoped to "
+            f"{spec.position_scope!r} without them needs `apply_intervention`, which knows the final real token"
         )
     # every leading axis indexes independent rows; the trailing axes the operand spans (at least one) are the units
     units = 1 if spec.unit_indices is not None else max(torch.as_tensor(spec.intervention_tensor).ndim, 1)
@@ -1191,6 +1253,11 @@ def require_position_scope(backend: Any, spec: InterventionSpec, *, backend_name
     """
     scope = normalize_position_scope(spec.position_scope)
     scopes, _ops = _declared_axes(backend, backend_name=backend_name)
+    if spec.row_positions is not None and not getattr(backend.intervention_support, "row_positions", False):
+        raise NotImplementedError(
+            f"backend {backend_name!r} does not declare `row_positions` (one position per batch row); it would read "
+            "the spec's `positions`, find none, and edit a different position set"
+        )
     if scope.value not in scopes:
         raise NotImplementedError(
             f"backend {backend_name!r} cannot apply an intervention with position_scope={scope.value!r}; it declares "
