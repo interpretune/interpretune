@@ -469,6 +469,21 @@ class TestGradientAccumulation:
         assert torch.allclose(module.model.weight, reference.model.weight)
         assert torch.allclose(module.model.bias, reference.model.bias)
 
+    def test_before_optimizer_step_hook_sees_complete_unapplied_gradients(self):
+        module = TinyModule()
+        seen = []
+
+        def before(optimizer):
+            assert optimizer is module.optimizers[0]
+            seen.append((module.model.weight.grad.clone(), module.model.weight.detach().clone()))
+
+        module.on_before_optimizer_step = before
+        ctx = _train(module, dm={"n_train": 5}, accumulate_grad_batches=2)
+        assert len(seen) == ctx.optimizer_step == 3  # the flushed partial window calls it too
+        grad, weight = seen[0]
+        assert grad.abs().sum() > 0
+        assert torch.equal(weight.flatten()[0], torch.tensor(module.weight_at_batch[1]))  # not yet applied
+
     def test_max_steps_counts_optimizer_steps_not_batches(self):
         module = TinyModule()
         ctx = _train(module, max_epochs=3, dm={"n_train": 6}, max_steps=1, accumulate_grad_batches=2)

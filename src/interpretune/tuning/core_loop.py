@@ -168,11 +168,18 @@ class FTSCoreCallback:
     def _install(self, ctx: Any) -> None:
         """Make the tuning scheduler's optimizer the module's (it can change at a phase transition), with no
         module-owned lr schedulers left for the loop to step, and give the module's memory profiler the schedule's
-        depth as its training phase."""
+        depth as its training phase.
+
+        Interventions training several copies in one pass are checked first (``require_copies_exact``): the phase
+        must thaw nothing the copies share and the optimizer's update must be elementwise.
+        """
         from interpretune.runners.distributed import step_per_tensor
+        from interpretune.tuning.interventions import require_copies_exact
 
         assert self.tuning_scheduler is not None
         optimizers, lr_scheduler_configs = [self.tuning_scheduler.optimizer], []
+        # every install follows a possible phase transition, which may thaw a tensor the copies would share
+        require_copies_exact(ctx.module, optimizers)
         step_per_tensor(optimizers, ctx.dist_run)
         state = getattr(ctx.module, "_it_state", None)
         if state is not None:

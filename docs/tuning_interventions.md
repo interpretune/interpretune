@@ -92,3 +92,46 @@ finetuning-scheduler's per-phase `refreeze` and `restore` keys let each phase be
 ```
 
 `layers:-4:` needs the layer structure a venngram component map gives the module's view. Where no published map describes the model, the view addresses tensors by name and role only, and a stage names its blocks by regex instead (for example `model\.model\.layers\.(2[4-7])\..*`). `refreeze` and `restore` run on the core loop; the Lightning callback refuses both keys.
+
+## Several fits in one pass
+
+Cross-validation folds, seeds and learning-rate arms are independent fits of one intervention over the same frozen
+model. With `copies` set, they train together: the operand gets a leading copy axis, each batch row carries the copy it
+trains, and the frozen model runs once over every copy's rows. Copy $k$ trains exactly as its own fit would, to
+floating-point reduction order, because the base is frozen and nothing else couples the copies:
+
+- **Rows.** `ZippedFitLoaders` takes each fit's loader (its rows, its seeded generator) and stacks one batch from each
+  per step, with the copy of each row under `copy_index`. Each fit's loader runs on its own stream, so copy $k$ sees
+  the batches its fit would see, step by step. Pad every fit's sequences to one fixed length, so rows stack.
+- **Loss.** `per_copy_loss` sums each copy's mean loss: the gradient for copy $k$ is then its own fit's.
+- **Clipping.** `clip_grad_norm_per_copy` clips each copy by its own norm, in the module's `on_before_optimizer_step`
+  hook (the core loop calls it where Lightning does). A Trainer's `gradient_clip_val` is refused.
+- **What may train.** A phase that thaws anything but copies operands (a base tensor, a single-copy intervention), or
+  an optimizer whose update is not elementwise (only torch's `SGD`, `Adam`, `AdamW`, `RMSprop` and `Adagrad` are
+  accepted), is refused by name when training starts and at every phase transition.
+
+```python
+from interpretune.tuning.interventions import (
+    ZippedFitLoaders, bind_rows, clip_grad_norm_per_copy, intervention_copies, per_copy_loss
+)
+
+
+# configured with `tuning_interventions: [{name: steer, site: ..., copies: 5}]`, and a datamodule whose
+# train_dataloader() returns ZippedFitLoaders([fold_0_loader, ..., fold_4_loader])
+class MyFoldsModule(MyModule):
+    def training_step(self, batch, batch_idx):
+        rows = batch["copy_index"].tolist()
+        bind_rows(self, row_copies=rows)
+        row_losses = self.row_losses(batch)  # one loss per row, shape (batch,)
+        loss, per_copy = per_copy_loss(row_losses, rows, intervention_copies(self))
+        self.log_dict({f"loss_copy_{k}": v for k, v in enumerate(per_copy)})
+        return loss
+
+    def on_before_optimizer_step(self, optimizer):
+        clip_grad_norm_per_copy(self, max_norm=1.0)
+```
+
+`split_copies(module, "steer")` returns each trained copy as its own single-copy intervention, for whatever exports one.
+The copies agree with separate fits per optimizer step: anything paced by epochs follows the zipped loader's epochs,
+and a model with active dropout draws one random stream for all the rows, so pace these fits by steps and run the frozen
+model without dropout.

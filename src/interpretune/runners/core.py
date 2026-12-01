@@ -397,7 +397,7 @@ def core_train_loop(
             if accumulated:
                 # the epoch's partial window steps before validation, so validation sees the final weights
                 assert ctx.optimizer is not None
-                ctx.optimizer.step()
+                _optimizer_step(module, ctx.optimizer)
                 _optimizer_step_done(ctx, output)
             if val_dataloader is not None:
                 module.model.eval()
@@ -807,7 +807,7 @@ def run_step(
         )
         (output * loss_scale).backward() if loss_scale != 1.0 else output.backward()
         if step_optimizer:
-            optimizer.step()
+            _optimizer_step(module, optimizer)
     module.global_step += 1
 
     if as_generator:
@@ -818,6 +818,22 @@ def run_step(
         return generator()  # Return a generator object
     else:
         return output
+
+
+def _optimizer_step(module: Any, optimizer: Optimizable) -> None:
+    """Step ``optimizer`` after the module's optional ``on_before_optimizer_step(optimizer)`` hook.
+
+    The hook is Lightning's, called where Lightning calls it: the gradients are complete and not yet applied, so a
+    module clips there (a per-copy clip, :func:`~interpretune.tuning.interventions.clip_grad_norm_per_copy`).
+    """
+    _call_itmodule_hook(
+        module,
+        hook_name="on_before_optimizer_step",
+        hook_msg="Running before optimizer step hook",
+        optional=True,
+        optimizer=optimizer,
+    )
+    optimizer.step()
 
 
 def _refuse_nonfinite_loss(module: Any, loss: Any, batch_idx: int) -> None:

@@ -118,47 +118,98 @@ class OpIntervention(nn.Module):
             :class:`LearnedOperand` takes) for a :class:`LearnedOperand` starting where the op is the identity (``0``
             for ``add``, ``1 / scale_factor`` for ``scale``).
         scale_factor: A fixed multiplier on the operand (nonzero).
+        copies: How many independent copies of the operand train together in one pass (several fits over one frozen
+            model: cross-validation folds, seeds, learning-rate arms). Above ``1`` the operand has a leading copy axis,
+            ``(copies, *shape)``, a shape given here allocating every copy at the op's identity, and each forward needs
+            ``row_copies``. See :func:`bind_rows`, :func:`per_copy_loss` and :func:`clip_grad_norm_per_copy`.
 
     Attributes:
         row_positions: ``None`` (the default) to edit every position, or one absolute position per batch row, set by
             the caller before each forward, to edit each row at that position alone (a run-on readout's read
             positions, which change from batch to batch). Gradients reach the operand from those positions only.
+        row_copies: With ``copies`` above ``1``, the copy each batch row trains, one index per row, set by the caller
+            before each forward as ``row_positions`` is. Row $i$ is edited with copy ``row_copies[i]`` alone, so each
+            copy's gradient comes from its own rows.
     """
 
     row_positions: tuple[int, ...] | None = None
+    row_copies: tuple[int, ...] | None = None
 
-    def __init__(self, op: str, operand: nn.Module | int | Sequence[int], scale_factor: float = 1.0) -> None:
+    def __init__(
+        self, op: str, operand: nn.Module | int | Sequence[int], scale_factor: float = 1.0, *, copies: int = 1
+    ) -> None:
         super().__init__()
         _require_trainable_op(op)
         if not scale_factor:
             raise ValueError(
                 "A trainable intervention's scale_factor must be nonzero: at zero its operand has no effect"
             )
+        if type(copies) is not int or copies < 1:
+            raise ValueError(f"copies must be a positive integer, got {copies!r}")
         self.op = op
         self.scale_factor = scale_factor
+        self.copies = copies
         if not isinstance(operand, nn.Module):
-            operand = LearnedOperand(operand, 0.0 if op == "add" else 1.0 / scale_factor)
+            shape = (operand,) if isinstance(operand, int) else tuple(operand)
+            operand = LearnedOperand(
+                (copies, *shape) if copies > 1 else shape, 0.0 if op == "add" else 1.0 / scale_factor
+            )
         self.operand = operand
+
+    def _spec(self, operand: torch.Tensor, row_positions: tuple[int, ...] | None) -> Any:
+        from interpretune.analysis.backends.interventions import InterventionSpec, PositionScope
+
+        if row_positions is None:
+            return InterventionSpec(
+                operand, op=self.op, scale_factor=self.scale_factor, position_scope=PositionScope.ALL_POSITIONS
+            )
+        return InterventionSpec(
+            operand,
+            op=self.op,
+            scale_factor=self.scale_factor,
+            position_scope=PositionScope.POSITIONS,
+            row_positions=tuple(row_positions),
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """``x`` with the op applied."""
         # imported here: this module is imported with the module configuration, and the op seam imports the analysis
         # package, which a configuration import must not pull in
-        from interpretune.analysis.backends.interventions import InterventionSpec, PositionScope, apply_op
+        from interpretune.analysis.backends.interventions import apply_op
 
-        if self.row_positions is None:
-            spec = InterventionSpec(
-                self.operand(), op=self.op, scale_factor=self.scale_factor, position_scope=PositionScope.ALL_POSITIONS
+        positions = None if self.row_positions is None else tuple(self.row_positions)
+        if self.copies == 1:
+            return apply_op(x, self._spec(self.operand(), positions))
+        operands = self.operand()
+        if operands.shape[0] != self.copies:
+            raise ValueError(
+                f"an intervention with {self.copies} copies needs an operand with a leading copy axis of "
+                f"{self.copies}, got shape {tuple(operands.shape)}"
             )
-        else:
-            spec = InterventionSpec(
-                self.operand(),
-                op=self.op,
-                scale_factor=self.scale_factor,
-                position_scope=PositionScope.POSITIONS,
-                row_positions=tuple(self.row_positions),
-            )
-        return apply_op(x, spec)
+        rows = _check_row_copies(self.row_copies, self.copies, x.shape[0])
+        index = torch.as_tensor(rows, device=x.device)
+        out = x
+        for copy in sorted(set(rows)):
+            selected = (index == copy).nonzero().squeeze(1)
+            part = None if positions is None else tuple(positions[i] for i in selected.tolist())
+            edited = apply_op(x.index_select(0, selected), self._spec(operands[copy], part))
+            out = out.index_copy(0, selected, edited)
+        return out
+
+
+def _check_row_copies(row_copies: Sequence[int] | None, copies: int, batch: int) -> tuple[int, ...]:
+    """``row_copies`` as a tuple, or a refusal naming what is wrong with it."""
+    if row_copies is None:
+        raise ValueError(
+            f"an intervention with {copies} copies needs `row_copies` (the copy each batch row trains) before each "
+            "forward: set it with `bind_rows`; it is never broadcast to every copy"
+        )
+    rows = tuple(row_copies)
+    if len(rows) != batch:
+        raise ValueError(f"row_copies has {len(rows)} entries but the batch has {batch} rows; give one copy per row")
+    if any(type(r) is not int or not 0 <= r < copies for r in rows):
+        raise ValueError(f"row_copies must be copy indices in [0, {copies}), got {rows!r}")
+    return rows
 
 
 class _ConstantOperand(nn.Module):
@@ -564,6 +615,8 @@ class InterventionCfg:
         scale_factor: A fixed multiplier on the operand.
         book: The address book whose named sets ``site`` references: a local path to a book document, or a venngram
             store reference to a published one, so one shared book names the site on every backend.
+        copies: Independent copies of the operand trained together in one pass (:class:`OpIntervention`'s
+            ``copies``). A unit intervention takes one copy.
 
     A configured intervention's operand starts where its op is the identity and is tunable (``intervention:<name>``).
     A frozen one would be a no-op, so there is no ``frozen`` setting: a later stage holds a trained operand fixed with
@@ -577,6 +630,7 @@ class InterventionCfg:
     shape: int | tuple[int, ...] | None = None
     scale_factor: float = 1.0
     book: str | None = None
+    copies: int = 1
 
     def __post_init__(self) -> None:
         # a YAML list arrives as a list; the operand's shape is a tuple
@@ -629,6 +683,11 @@ def attach_configured_interventions(
             sets = books[cfg.book]
         units = _unit_splice(root, cfg.site, sets)[1] if is_site_address(cfg.site) else None
         if units is not None:
+            if cfg.copies != 1:
+                raise ValueError(
+                    f"unit intervention {cfg.name!r} sets copies={cfg.copies}; copies apply to a whole-site operand "
+                    "(OpIntervention), not to a unit intervention"
+                )
             if cfg.shape is not None and cfg.shape not in (len(units), (len(units),)):
                 raise ValueError(f"unit intervention {cfg.name!r} has {len(units)} units, not shape {cfg.shape!r}")
             intervention = UnitIntervention(cfg.op, units, scale_factor=cfg.scale_factor)
@@ -637,6 +696,278 @@ def attach_configured_interventions(
         shape = cfg.shape if cfg.shape is not None else _model_hidden_size(root)
         if shape is None:
             raise ValueError(f"Intervention {cfg.name!r} needs a `shape`: the model's hidden size is not readable")
-        intervention = OpIntervention(cfg.op, shape, scale_factor=cfg.scale_factor)
+        intervention = OpIntervention(cfg.op, shape, scale_factor=cfg.scale_factor, copies=cfg.copies)
         attached.append(attach_intervention(root, cfg.name, intervention, cfg.site, sets=sets))
     return attached
+
+
+# Training several copies in one pass. With the base frozen, copy k's loss reads only its own rows, so the gradient of
+# the summed per-copy losses with respect to copy k is copy k's own; what would couple the copies is a thawed shared
+# tensor, a loss or clip normalized over the whole batch, or an optimizer whose update reads more than one element.
+
+#: Optimizers whose update is elementwise, so one optimizer over stacked copies steps each copy as its own would.
+#: A factored or layer-wise optimizer (Adafactor, LAMB, LARS, Shampoo) shares a statistic across the copy axis.
+ELEMENTWISE_OPTIMIZERS: frozenset[str] = frozenset({"SGD", "Adam", "AdamW", "RMSprop", "Adagrad"})
+
+
+def _copies_interventions(root: nn.Module) -> dict[str, OpIntervention]:
+    held = _interventions(root)
+    if held is None:
+        return {}
+    return {name: m for name, m in held.items() if isinstance(m, OpIntervention) and m.copies > 1}
+
+
+def intervention_copies(root: nn.Module) -> int:
+    """The number of copies ``root``'s attached interventions train in one pass: ``1`` when none has copies.
+
+    Raises:
+        ValueError: two attached interventions declare different numbers of copies, so a row's copy index would mean
+            different fits to each.
+    """
+    counts = {name: m.copies for name, m in _copies_interventions(root).items()}
+    if len(set(counts.values())) > 1:
+        raise ValueError(f"attached interventions declare different numbers of copies: {counts}")
+    return next(iter(counts.values()), 1)
+
+
+def bind_rows(
+    root: nn.Module, *, row_positions: Sequence[int] | None = None, row_copies: Sequence[int] | None = None
+) -> None:
+    """Bind the next forward's rows on every attached :class:`OpIntervention`: the position each row is edited at
+    (``None``: every position) and, for an intervention with copies, the copy each row trains.
+
+    Both are set on every call, so a training step calls it once per batch with what that batch carries.
+
+    Raises:
+        ValueError: ``row_copies`` is given but no attached intervention has copies.
+    """
+    copied = _copies_interventions(root)
+    if row_copies is not None and not copied:
+        raise ValueError("row_copies was given, but no attached intervention trains more than one copy")
+    held = _interventions(root)
+    for intervention in held.values() if held is not None else ():
+        if isinstance(intervention, OpIntervention):
+            intervention.row_positions = None if row_positions is None else tuple(row_positions)
+            if intervention.copies > 1:
+                intervention.row_copies = None if row_copies is None else tuple(int(c) for c in row_copies)
+
+
+def per_copy_loss(
+    row_losses: torch.Tensor,
+    row_copies: Sequence[int] | torch.Tensor,
+    copies: int,
+    *,
+    row_weights: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The sum over copies of each copy's mean loss, and the per-copy losses.
+
+    The gradient of the sum with respect to copy $k$ is the gradient of copy $k$'s mean, which is what a fit of that
+    copy alone would step on. A mean over the whole batch instead would weight each copy by its share of the rows.
+
+    Args:
+        row_losses: One loss per batch row, ``(batch,)``.
+        row_copies: The copy each row trains.
+        copies: The number of copies.
+        row_weights: Optional per-row weights (a row's token count, say), when a single fit's loss is a weighted mean
+            over rows rather than a plain one.
+
+    Returns:
+        The summed loss to call ``backward()`` on, and the ``(copies,)`` per-copy losses, for logging.
+
+    Raises:
+        ValueError: the shapes disagree, or a copy has no row in the batch (its separate fit would have stepped on
+            rows this batch does not carry).
+    """
+    if row_losses.ndim != 1:
+        raise ValueError(f"row_losses must be one loss per row, (batch,), got shape {tuple(row_losses.shape)}")
+    index = torch.as_tensor(row_copies, device=row_losses.device, dtype=torch.long)
+    rows = _check_row_copies(index.tolist(), copies, row_losses.shape[0])
+    if missing := sorted(set(range(copies)) - set(rows)):
+        raise ValueError(f"copies {missing} have no row in this batch, so their fits would not step on it")
+    weights = torch.ones_like(row_losses) if row_weights is None else row_weights.to(row_losses)
+    if weights.shape != row_losses.shape:
+        raise ValueError(f"row_weights has shape {tuple(weights.shape)}, not the rows' {tuple(row_losses.shape)}")
+    totals = torch.zeros(copies, dtype=row_losses.dtype, device=row_losses.device)
+    per_copy = totals.index_add(0, index, row_losses * weights) / totals.index_add(0, index, weights)
+    return per_copy.sum(), per_copy
+
+
+def _copy_params(root: nn.Module) -> list[tuple[str, nn.Parameter]]:
+    copies = intervention_copies(root)
+    params = []
+    for name, intervention in _copies_interventions(root).items():
+        for pname, param in intervention.named_parameters():
+            if param.ndim == 0 or param.shape[0] != copies:
+                raise ValueError(
+                    f"interventions.{name}.{pname} has shape {tuple(param.shape)}, without a leading copy axis of "
+                    f"{copies}, so it cannot be clipped or split per copy"
+                )
+            params.append((f"{INTERVENTIONS_ATTR}.{name}.{pname}", param))
+    return params
+
+
+def clip_grad_norm_per_copy(root: nn.Module, max_norm: float, norm_type: float = 2.0) -> torch.Tensor:
+    """Clip each copy's gradient by that copy's own norm, as ``torch.nn.utils.clip_grad_norm_`` clips one fit's.
+
+    A copy's norm is taken over its slice of every copies operand attached to ``root``, as a fit of that copy alone
+    would take it over all its trainable tensors. Call it between ``backward()`` and the optimizer step: in a module's
+    ``on_before_optimizer_step`` hook, which the core loop and Lightning both call there. A global clip would scale
+    every copy by the norm of all of them, coupling fits that are independent.
+
+    Returns:
+        The ``(copies,)`` per-copy norms before clipping.
+    """
+    copies = intervention_copies(root)
+    grads = [p.grad for _, p in _copy_params(root) if p.grad is not None]
+    if not grads:
+        return torch.zeros(copies)
+    norms = torch.stack(
+        [
+            torch.linalg.vector_norm(
+                torch.stack([torch.linalg.vector_norm(g[copy], norm_type) for g in grads]), norm_type
+            )
+            for copy in range(copies)
+        ]
+    )
+    coef = torch.clamp(max_norm / (norms + 1e-6), max=1.0)
+    for g in grads:
+        g.mul_(coef.to(g).reshape(-1, *([1] * (g.ndim - 1))))
+    return norms
+
+
+def require_copies_exact(root: nn.Module, optimizers: Sequence[Any] = ()) -> None:
+    """Refuse a training setup in which copies attached to ``root`` would not train as their separate fits would.
+
+    A no-op when no attached intervention has copies.
+
+    Raises:
+        ValueError: a trainable tensor is not a copies operand (a base tensor or a single-copy intervention, which
+            every copy would share), or an optimizer is not one whose update is elementwise
+            (:data:`ELEMENTWISE_OPTIMIZERS`).
+    """
+    if intervention_copies(root) == 1:
+        return
+    own = {id(p) for _, p in _copy_params(root)}
+    shared = [name for name, p in root.named_parameters() if p.requires_grad and id(p) not in own]
+    if shared:
+        listed = ", ".join(shared[:5]) + (f" and {len(shared) - 5} more" if len(shared) > 5 else "")
+        raise ValueError(
+            f"copies train together only over a frozen base, but {listed} would also train, shared by every copy; "
+            "freeze them, or fit them separately"
+        )
+    for optimizer in optimizers:
+        if type(optimizer).__name__ not in ELEMENTWISE_OPTIMIZERS or type(optimizer).__module__.split(".")[0] != (
+            "torch"
+        ):
+            raise ValueError(
+                f"{type(optimizer).__module__}.{type(optimizer).__name__} is not an optimizer whose update is known to "
+                f"be elementwise, so stacked copies may share its statistics; use one of torch.optim's "
+                f"{', '.join(sorted(ELEMENTWISE_OPTIMIZERS))}"
+            )
+
+
+def split_copies(root: nn.Module, name: str) -> list[OpIntervention]:
+    """Each copy of the attached intervention ``name`` as its own single-copy :class:`OpIntervention`.
+
+    Each holds that copy's trained operand (detached), with the same op and scale factor, so whatever exports one
+    intervention exports each copy as its own artifact, with no copy axis in its format.
+
+    Raises:
+        KeyError: no intervention of that name is attached.
+        ValueError: it does not have copies.
+    """
+    held = _interventions(root)
+    if held is None or name not in held:
+        raise KeyError(f"No intervention named {name!r} is attached")
+    intervention = held[name]
+    if not isinstance(intervention, OpIntervention) or intervention.copies == 1:
+        raise ValueError(f"intervention {name!r} has one copy; there is nothing to split")
+    operands = intervention.operand().detach()
+    singles = []
+    for copy in range(intervention.copies):
+        single = OpIntervention(intervention.op, tuple(operands.shape[1:]), scale_factor=intervention.scale_factor)
+        assert isinstance(single.operand, LearnedOperand)
+        with torch.no_grad():
+            single.operand.value.copy_(operands[copy])
+        singles.append(single)
+    return singles
+
+
+def _stack_fit_batches(batches: Sequence[Any], copy_key: str) -> dict[str, Any]:
+    """One batch from one batch per fit: tensors concatenated along rows, lists joined, the copy of each row added."""
+    keys = set(batches[0]) if isinstance(batches[0], Mapping) else None
+    if keys is None or any(not isinstance(b, Mapping) or set(b) != keys for b in batches):
+        raise ValueError("each fit's loader must yield mappings with the same keys, to stack them into one batch")
+    if copy_key in keys:
+        raise ValueError(f"the fits' batches already carry {copy_key!r}; choose another `copy_key`")
+    stacked: dict[str, Any] = {}
+    sizes: list[int] | None = None
+    for key in sorted(keys):
+        values = [b[key] for b in batches]
+        if all(isinstance(v, torch.Tensor) and v.ndim >= 1 for v in values):
+            if len({tuple(v.shape[1:]) for v in values}) > 1:
+                shapes = [tuple(v.shape) for v in values]
+                raise ValueError(
+                    f"{key!r} has shapes {shapes} across the fits; rows stack only when every axis but the first "
+                    "agrees, so pad every fit's sequences to one fixed length"
+                )
+            stacked[key] = torch.cat(values)
+            sizes = sizes or [v.shape[0] for v in values]
+        elif all(isinstance(v, (list, tuple)) for v in values):
+            stacked[key] = [item for v in values for item in v]
+        elif all(v == values[0] for v in values[1:]):
+            stacked[key] = values[0]
+        else:
+            raise ValueError(f"{key!r} differs across the fits' batches and is neither a tensor nor a list of rows")
+    if sizes is None:
+        raise ValueError("the fits' batches hold no tensor with a row axis, so their rows cannot be counted")
+    stacked[copy_key] = torch.cat([torch.full((n,), copy, dtype=torch.long) for copy, n in enumerate(sizes)])
+    return stacked
+
+
+class ZippedFitLoaders:
+    """One loader per fit, yielding one batch per step that stacks a batch from each, for copies trained together.
+
+    Each fit's loader is iterated on its own and restarted when it runs out, independently of the others and of this
+    loader's epochs, so copy $k$ sees exactly the batches its fit alone would see, step by step: give each loader its
+    fit's rows and its own seeded generator. The stacked batch carries the copy of each row under ``copy_key``, for
+    :func:`bind_rows` and :func:`per_copy_loss`.
+
+    The copies agree with separate fits per optimizer step. Anything paced by epochs (an epoch-interval lr schedule,
+    an epoch-end transition, an accumulation window cut short at an epoch's end) follows this loader's epochs instead,
+    and stochastic layers (dropout) draw from one random stream for the stacked rows: for exact agreement, pace a fit
+    by steps and run the frozen model without dropout.
+
+    Args:
+        loaders: Each fit's loader, in copy order, yielding mappings with the same keys.
+        copy_key: The key of the per-row copy index in each stacked batch.
+        steps: Batches per epoch of this loader; by default the longest fit loader's length.
+
+    Raises:
+        ValueError: fewer than two loaders are given.
+    """
+
+    def __init__(self, loaders: Sequence[Any], *, copy_key: str = "copy_index", steps: int | None = None) -> None:
+        if len(loaders) < 2:
+            raise ValueError(f"zipping fits needs at least two loaders, got {len(loaders)}")
+        self.loaders = list(loaders)
+        self.copy_key = copy_key
+        self.steps = steps
+        self._iters: list[Any] = [None] * len(self.loaders)
+
+    def __len__(self) -> int:
+        return self.steps if self.steps is not None else max(len(loader) for loader in self.loaders)
+
+    def _next(self, copy: int) -> Any:
+        for restarted in (False, True):
+            if restarted or self._iters[copy] is None:
+                self._iters[copy] = iter(self.loaders[copy])
+            try:
+                return next(self._iters[copy])
+            except StopIteration:
+                continue
+        raise ValueError(f"the loader of copy {copy} yields no batch")
+
+    def __iter__(self):
+        for _ in range(len(self)):
+            yield _stack_fit_batches([self._next(copy) for copy in range(len(self.loaders))], self.copy_key)

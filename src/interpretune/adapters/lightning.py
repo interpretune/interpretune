@@ -74,7 +74,26 @@ if _LIGHTNING_AVAILABLE:
             """
             # ensure model is in training mode (e.g. needed for some edge cases w/ skipped sanity checking)
             self.model.train()
+            self._require_copies_exact()
             return super().on_train_start()  # pyright: ignore[reportAttributeAccessIssue]  # LightningModule method when mixed in
+
+        def _require_copies_exact(self) -> None:
+            """Refuse a Trainer setup that would couple interventions training several copies in one pass.
+
+            A Trainer's ``gradient_clip_val`` clips by the norm of every copy together; the module clips per copy
+            (``clip_grad_norm_per_copy``) in ``on_before_optimizer_step`` instead.
+            """
+            from interpretune.tuning.interventions import intervention_copies, require_copies_exact
+
+            module: Any = self  # a mixin: the composed LightningModule
+            if intervention_copies(module) == 1:
+                return
+            if clip := getattr(module.trainer, "gradient_clip_val", None):
+                raise MisconfigurationException(
+                    f"Trainer(gradient_clip_val={clip}) clips every copy of an intervention by their joint norm; leave "
+                    "it unset and clip per copy with `clip_grad_norm_per_copy` in `on_before_optimizer_step`"
+                )
+            require_copies_exact(module, module.trainer.optimizers)
 
         def _analysis_cfg_of(self):
             """Read the bound analysis config without tripping the unset warning.
