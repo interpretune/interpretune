@@ -51,7 +51,9 @@ than by attaching it frozen.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -72,6 +74,11 @@ _HOOKS_ATTR = "_intervention_hooks"
 _SITES_ATTR = "_intervention_sites"
 # each attached intervention's resolved module, by name: where its view places it (`intervention_placements`)
 _PLACED_ATTR = "_intervention_placed"
+# the attribute each splice hook carries naming the intervention it calls, so hooks on a model can be traced back to
+# their interventions (`hooked_interventions`)
+_HOOK_TAG = "_it_intervention"
+# the ids of the interventions `paused_interventions` holds in the current context
+_PAUSED: ContextVar[frozenset[int]] = ContextVar("interpretune_paused_interventions", default=frozenset())
 
 
 def _require_trainable_op(op: str) -> None:
@@ -439,15 +446,19 @@ def attach_intervention(
     else:
 
         def rewrite(module: nn.Module, args: tuple[Any, ...], output: Any) -> Any:
+            if _is_paused(intervention):
+                return output
             return _with_first(output, intervention(_first(output)))
 
-        def rewrite_input(module: nn.Module, args: tuple[Any, ...]) -> tuple[Any, ...]:
+        def rewrite_input(module: nn.Module, args: tuple[Any, ...]) -> tuple[Any, ...] | None:
+            if _is_paused(intervention):
+                return None
             return (intervention(args[0]), *args[1:])
 
         if io == "input":
-            handle = target.register_forward_pre_hook(rewrite_input)
+            handle = target.register_forward_pre_hook(_tagged(rewrite_input, intervention))
         else:
-            handle = target.register_forward_hook(rewrite)
+            handle = target.register_forward_hook(_tagged(rewrite, intervention))
     held[name] = intervention
     hooks: dict[str, Any] = root.__dict__.setdefault(_HOOKS_ATTR, {})
     sites: dict[str, tuple[str, Literal[False] | FrozenKind]] = root.__dict__.setdefault(_SITES_ATTR, {})
@@ -455,6 +466,46 @@ def attach_intervention(
     sites[name] = (site, frozen)
     root.__dict__.setdefault(_PLACED_ATTR, {})[name] = path
     return intervention
+
+
+def _tagged(hook: Any, intervention: nn.Module) -> Any:
+    setattr(hook, _HOOK_TAG, intervention)
+    return hook
+
+
+def _is_paused(intervention: nn.Module) -> bool:
+    return id(intervention) in _PAUSED.get()
+
+
+@contextmanager
+def paused_interventions(interventions: Iterable[nn.Module]) -> Iterator[None]:
+    """Run the enclosed forwards with ``interventions`` (attached with :func:`attach_intervention`) passing their
+    activations through unedited.
+
+    Their hooks still run, so an intervention bound to one call of a module keeps counting that module's calls.
+    A one-position batch builds its prefix cache this way, without the edits that act at the read position
+    (:mod:`interpretune.tuning.one_position`).
+    """
+    token = _PAUSED.set(_PAUSED.get() | {id(i) for i in interventions})
+    try:
+        yield
+    finally:
+        _PAUSED.reset(token)
+
+
+def hooked_interventions(model: nn.Module) -> list[nn.Module]:
+    """The interventions spliced into ``model``'s modules by :func:`attach_intervention`, from the hooks
+    themselves, whichever root they were attached through.
+
+    Each appears once, in module order.
+    """
+    found: dict[int, nn.Module] = {}
+    for module in model.modules():
+        for hooks in (module._forward_pre_hooks, module._forward_hooks):
+            for hook in hooks.values():
+                if (intervention := getattr(hook, _HOOK_TAG, None)) is not None:
+                    found.setdefault(id(intervention), intervention)
+    return list(found.values())
 
 
 class _Handles:
@@ -517,19 +568,19 @@ def _attach_at_call(root: nn.Module, target: nn.Module, resolved: Any, intervent
         return n == index
 
     def rewrite(module: nn.Module, args: tuple[Any, ...], output: Any) -> Any:
-        if not this_call():
+        if not this_call() or _is_paused(intervention):
             return output
         return _write_at(output, read_path, intervention(_read_at(output, read_path)))
 
     def rewrite_input(module: nn.Module, args: tuple[Any, ...]) -> tuple[Any, ...] | None:
-        if not this_call():
+        if not this_call() or _is_paused(intervention):
             return None
         return _write_at(args, read_path, intervention(_read_at(args, read_path)))
 
     reset = model.register_forward_pre_hook(restart)
     if resolved.io == "input":
-        return _Handles(reset, target.register_forward_pre_hook(rewrite_input))
-    return _Handles(reset, target.register_forward_hook(rewrite))
+        return _Handles(reset, target.register_forward_pre_hook(_tagged(rewrite_input, intervention)))
+    return _Handles(reset, target.register_forward_hook(_tagged(rewrite, intervention)))
 
 
 def detach_intervention(root: nn.Module, name: str) -> nn.Module:
