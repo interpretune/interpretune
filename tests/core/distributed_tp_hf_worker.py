@@ -10,6 +10,11 @@ A checkpoint whose model has query and key norms (Gemma 3) has them frozen when 
 the step, as a schedule would. ``--tp-plan`` gives the plan explicitly, and ``--no-gradient-sum`` is the control that
 leaves each rank's gradient of those norms its own. ``--bridge`` runs the model inside a TransformerLens bridge.
 
+``--intervention <layer>`` adds a trainable vector to that decoder layer's output on both copies, as an attached
+intervention does, and records how far its gradient is from the reference's. ``--layouts`` records, for every split
+parameter, how far its ``full_tensor()`` is from the reference's weight and whether ``distribute_tensor`` (which loads a
+meta-built model's split parameters) cuts the same local slice from the whole weight.
+
 Writes ``<out_dir>/rank<rank>.json`` with the split parameters and the forward's and the stepped forward's distance
 from the reference, or the placement's refusal.
 """
@@ -56,6 +61,36 @@ def load(checkpoint: str, bridge: bool) -> Holder:
     return Holder(model)
 
 
+def intervene(holder: Holder, layer: int) -> torch.Tensor:
+    """Add a trainable vector to decoder layer ``layer``'s output, the same vector on every rank and copy."""
+    model = holder.model.model
+    generator = torch.Generator().manual_seed(1)
+    delta = (0.1 * torch.randn(model.config.get_text_config().hidden_size, generator=generator)).requires_grad_(True)
+
+    def shift(module: nn.Module, args: tuple, output: torch.Tensor | tuple) -> torch.Tensor | tuple:
+        return (output[0] + delta, *output[1:]) if isinstance(output, tuple) else output + delta
+
+    model.layers[layer].register_forward_hook(shift)
+    return delta
+
+
+def layouts(placed: Holder, reference: Holder, split: list[str]) -> dict[str, dict[str, object]]:
+    """For each split parameter: the largest distance of its ``full_tensor()`` from the reference's weight, and
+    whether ``distribute_tensor`` cuts the slice this rank holds from that weight."""
+    from torch.distributed.tensor import distribute_tensor
+
+    found: dict[str, dict[str, object]] = {}
+    for name in split:
+        param, whole = placed.get_parameter(name), reference.get_parameter(name).detach()
+        cut = distribute_tensor(whole, param.device_mesh, param.placements, src_data_rank=None).to_local()
+        found[name] = {
+            "placements": [str(p) for p in param.placements],
+            "full_diff": float((param.full_tensor() - whole).abs().max()),
+            "cut_matches": bool(torch.equal(cut, param.to_local())),
+        }
+    return found
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint", required=True)
@@ -63,6 +98,9 @@ def main() -> None:
     parser.add_argument("--tp-plan", type=json.loads, default=None)
     parser.add_argument("--bridge", action="store_true")
     parser.add_argument("--no-gradient-sum", action="store_true")
+    parser.add_argument("--intervention", type=int, default=None)
+    parser.add_argument("--layouts", action="store_true")
+    parser.add_argument("--control", choices=("layout", "input-gradient"), default=None)
     args = parser.parse_args()
 
     import interpretune.runners.distributed as distributed
@@ -74,6 +112,11 @@ def main() -> None:
     init_process_group(run)
     if args.no_gradient_sum:
         distributed._sum_partial_gradients = lambda *args: None
+    if args.control == "layout":  # slice concatenated gate and up projections as if they were interleaved
+        check = distributed._ExpertTensorParallel.check
+        distributed._ExpertTensorParallel.check = lambda self, *a: (*check(self, *a)[:2], False)  # type: ignore
+    elif args.control == "input-gradient":  # leave each rank's partial gradient of the experts' inputs its own
+        distributed._SumInputGradient.apply = staticmethod(lambda x, group: x)  # type: ignore
     placed, reference = (load(args.checkpoint, args.bridge) for _ in range(2))
     norms = [n for n, _ in placed.named_parameters() if ".q_norm." in n or ".k_norm." in n]
     for name in norms:
@@ -90,6 +133,12 @@ def main() -> None:
         out.write_text(json.dumps({"refused": str(err)}), encoding="utf-8")
         return
     record["split_params"] = sorted(n for n, p in placed.named_parameters() if type(p.data).__name__ == "DTensor")
+    if args.layouts:
+        record["layouts"] = layouts(placed, reference, record["split_params"])
+    deltas = {}
+    if args.intervention is not None:
+        for name, model in (("placed", placed), ("reference", reference)):
+            deltas[name] = intervene(model, args.intervention)
     input_ids = torch.arange(12).reshape(2, 6) % 128
     with torch.no_grad():
         before = reference(input_ids)
@@ -104,13 +153,19 @@ def main() -> None:
         for batch in (logits, model(input_ids.flip(0, 1))):
             nn.functional.cross_entropy(batch[:, :-1].flatten(0, 1), input_ids[:, 1:].flatten()).backward()
         grads[name] = {norm: model.get_parameter(norm).grad for norm in norms}
+        if deltas:
+            grads[name]["intervention"] = deltas[name].grad
         optimizer.step()
         with torch.no_grad():
             stepped[name] = model(input_ids)
-    record["norm_grad_diff"] = {
+    diffs = {
         n: float((g - grads["reference"][n]).abs().max() / grads["reference"][n].abs().max())
         for n, g in grads["placed"].items()
     }
+    if deltas:
+        record["intervention_grad_diff"] = diffs.pop("intervention")
+        record["intervention_grad_norm"] = float(grads["reference"]["intervention"].norm())
+    record["norm_grad_diff"] = diffs
     record["step_diff"] = float((stepped["placed"] - stepped["reference"]).abs().max())
     record["step_effect"] = float((stepped["reference"] - before).abs().max())
     out.write_text(json.dumps(record), encoding="utf-8")

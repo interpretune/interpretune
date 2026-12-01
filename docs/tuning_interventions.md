@@ -77,6 +77,31 @@ class MySteeredModule(MyModule):
         attach_intervention(self, "steer", OpIntervention("add", d_model), "point:hook_resid_post & layers:12")
 ```
 
+## One position per row, from a prefix cache
+
+When an edit acts at one position of each row and the loss reads that same position (a run-on readout's read position,
+say), the earlier positions do not depend on the edit and the later ones never reach it. A step can then run each
+row's read token alone, reading the earlier tokens from a cache built without gradients, instead of the whole
+sequence, which does about $T$ times the work for prompts of $T$ tokens. The read position's logits and the edit's
+gradient equal the full sequence's:
+
+```python
+from interpretune.tuning.one_position import one_position_batch
+
+edit = attach_intervention(self, "read", OpIntervention("add", d_model), "point:state.active & layers:15 & passes:3")
+...
+batch = one_position_batch(self.model, input_ids, read_positions, attention_mask, read_edits=[edit])
+logits = self.model(**batch).logits[:, -1]  # each row's read position
+```
+
+`read_edits` names the edits that act at the read position. They are paused while the prefix is built, so the cache is
+the unedited model's, and every other attached intervention edits the prefix as it edits a full sequence. Leave their
+`row_positions` unset: the forward holds one column per row. To build each item's prefix once and reuse it across
+epochs, `row_prefix_cache` builds one row's cache and `collate_one_position` collates a batch of them per step.
+Gradient checkpointing is refused, since transformers drops a checkpointed layer's cache while gradients are enabled,
+and so is a cache whose layers a copy cannot replay. The hybrid caches of models with short convolutions, such as
+Inkling 2 Mini's, are supported.
+
 ## Schedules: phases as stages
 
 finetuning-scheduler's per-phase `refreeze` and `restore` keys let each phase be a stage of the experiment, rather than a step of gradually thawing more. Here the steering vector trains alone. Then a second stage holds it fixed and tunes the last four blocks, starting from where the steering stage ended:

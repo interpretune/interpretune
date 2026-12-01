@@ -44,6 +44,7 @@ CT_WORKER = Path(__file__).with_name("distributed_ct_worker.py")
 LATENT_WORKER = Path(__file__).with_name("distributed_latent_worker.py")
 TP_BRIDGE_WORKER = Path(__file__).with_name("distributed_tp_bridge_worker.py")
 TP_HF_WORKER = Path(__file__).with_name("distributed_tp_hf_worker.py")
+EXPERT_TP_WORKER = Path(__file__).with_name("distributed_expert_tp_worker.py")
 TP_NNSIGHT_WORKER = Path(__file__).with_name("distributed_tp_nnsight_worker.py")
 TP_CT_WORKER = Path(__file__).with_name("distributed_tp_ct_worker.py")
 TP_ANALYSIS_WORKER = Path(__file__).with_name("distributed_tp_analysis_worker.py")
@@ -432,6 +433,100 @@ class TestPlacementChecks:
         model._tp_plan = {**model.tp_plan, "model.layers.*.mlp.experts": "local_colwise"}
         with pytest.raises(MisconfigurationException, match="experts the style 'local_colwise'"):
             hf_tp_plan(model, "model", 2)
+
+    def test_default_tp_plan_splits_hf_experts_with_their_module(self):
+        """An experts module transformers splits by expert tensor parallelism (``moe_tp_experts``) takes
+        interpretune's ``'expert_tp'`` style, its key anchored so that the module's children are not selected, and
+        its stacked weights' own entries are dropped, since the style splits them.
+
+        Experts alone split no attention heads, so the heads need not divide the ranks; the experts' intermediate
+        dimension must.
+        """
+        pytest.importorskip(
+            "transformers.models.inkling2_loop", reason="Inkling 2 Mini's classes are transformers 5.24's"
+        )
+        model = _tiny_inkling()
+        expected = {r"model\.model\.layers\.\d+\.mlp\.experts$": {"style": "expert_tp"}}
+        assert hf_tp_plan(model, "model", 2) == expected
+        assert hf_tp_plan(model, "model", 3) == expected  # four attention heads, which three ranks do not divide
+        holder = nn.Module()
+        holder.model = model
+        if _FTS_AVAILABLE:
+            assert sorted(_resolve_tp_plan(holder, expected, 2)) == [
+                f"model.model.layers.{i}.mlp.experts" for i in range(6)
+            ]
+            with pytest.raises(
+                MisconfigurationException, match=r"intermediate dimension \(16\) is not divisible by the 3"
+            ):
+                _resolve_tp_plan(holder, expected, 3)
+        model._tp_plan = {**model.tp_plan, "model.layers.*.mlp.experts.down_proj": "grouped_gemm"}
+        with pytest.raises(MisconfigurationException, match=r"experts\.down_proj the style 'grouped_gemm'"):
+            hf_tp_plan(model, "model", 2)
+
+    @staticmethod
+    def _experts_holder(forward_args: str = "hidden_states, top_k_index, top_k_weights", **flags) -> nn.Module:
+        from types import SimpleNamespace
+
+        from transformers.integrations.moe import use_experts_implementation
+
+        class Experts(nn.Module):
+            def __init__(self, config: SimpleNamespace) -> None:
+                super().__init__()
+                self.gate_up_proj = nn.Parameter(torch.zeros(2, 8, 4))
+                self.down_proj = nn.Parameter(torch.zeros(2, 4, 4))
+                self.act_fn = nn.SiLU()
+
+        namespace: dict = {}
+        exec(f"def forward(self, {forward_args}):\n    return None", namespace)
+        Experts.forward = namespace["forward"]  # type: ignore[method-assign]
+        holder = nn.Module()
+        holder.experts = use_experts_implementation(Experts, **flags)(SimpleNamespace(_experts_implementation="eager"))
+        return holder
+
+    @pytest.mark.skipif(not _FTS_AVAILABLE, reason="the tensor-parallel plan is finetuning-scheduler's")
+    def test_expert_tp_refuses_what_it_cannot_split(self):
+        plan = {"experts$": {"style": "expert_tp"}}
+        assert list(_resolve_tp_plan(self._experts_holder(), plan, 2)) == ["experts"]
+        refused = [
+            (self._experts_holder(has_bias=True), plan, "a bias, which the summed output would add once per rank"),
+            (self._experts_holder(has_post_expert_norm=True), plan, "a norm after each expert"),
+            (self._experts_holder(has_gate=False), plan, "no gate"),
+            (
+                self._experts_holder(is_transposed=True),
+                plan,
+                r"are not stacked expert weights of the layout it declares",
+            ),
+            (self._experts_holder("x, top_k_index, weights"), plan, "takes no hidden_states or top_k_weights"),
+            (
+                self._experts_holder(),
+                {"experts$": {"style": "expert_tp", "use_local_output": False}},
+                "use_local_output",
+            ),
+            # an exact module name selects that module alone; a regex matches every name it starts
+            (
+                self._experts_holder(),
+                {r"exp\w*": {"style": "expert_tp"}},
+                r"submodule experts\.act_fn.*end it with `\$`",
+            ),
+            (
+                self._experts_holder(),
+                {"nothing$": {"style": "expert_tp"}},
+                "'nothing\\$' specified in `tp_plan` did not",
+            ),
+            (
+                self._experts_holder(),
+                {"experts$": {"style": "colwise"}, "class:Experts": {"style": "expert_tp"}},
+                "selects experts for the style 'expert_tp' and for another one",
+            ),
+        ]
+        undecorated = nn.Module()
+        undecorated.experts = nn.Linear(4, 4)
+        refused.append((undecorated, plan, "declares their layout with transformers' experts decorator"))
+        for holder, bad, match in refused:
+            with pytest.raises(MisconfigurationException, match=match):
+                _resolve_tp_plan(holder, bad, 2)
+        with pytest.raises(MisconfigurationException, match=r"intermediate dimension \(4\) is not divisible by the 3"):
+            _resolve_tp_plan(self._experts_holder(), plan, 3)
 
     def test_tp_plan_without_finetuning_scheduler_is_refused(self, monkeypatch):
         import interpretune.runners.distributed as distributed
@@ -1390,6 +1485,116 @@ def test_two_rank_tp_default_plan_splits_hf_attention_heads_and_mlp(tiny_llama_c
         assert record["step_effect"] > 0.1 and record["step_diff"] < 1e-4
 
 
+def _tiny_inkling(vocab: int = 128) -> torch.nn.Module:
+    """A randomly initialized Inkling 2 Mini (its classes, tiny): every decoder layer's MLP is a mixture of four
+    experts stored as stacked 3D weights, with the gate and up projections concatenated in one."""
+    from transformers import Inkling2LoopTextConfig
+    from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForCausalLM
+
+    config = Inkling2LoopTextConfig(
+        vocab_size=vocab,
+        unpadded_vocab_size=vocab,
+        eos_token_id=1,
+        hidden_size=32,
+        num_hidden_layers=6,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        swa_num_attention_heads=4,
+        swa_num_key_value_heads=2,
+        swa_head_dim=8,
+        sliding_window_size=8,
+        d_rel=4,
+        rel_extent=16,
+        layer_types=["hybrid_sliding", "hybrid_sliding", "hybrid_sliding", "hybrid", "hybrid_sliding", "hybrid"],
+        max_position_embeddings=64,
+        moe_intermediate_size=16,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        n_layers_per_attn_res_block=2,
+        loop_layer_index_start=2,
+        loop_layer_index_end=4,
+        loop_num_passes=2,
+        loop_gate_rank=4,
+    )
+    torch.manual_seed(0)
+    model = Inkling2LoopForCausalLM(config).float()
+    with torch.no_grad():  # zero-initialized queries, convolutions and gates would make the softmaxes uniform
+        for name, param in model.named_parameters():
+            if param.numel() and float(param.abs().max()) == 0.0 and "e_score_correction_bias" not in name:
+                param.normal_(0.0, 0.5)
+    return model
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="two gloo ranks under torch.distributed.run, on Linux only")
+@pytest.mark.skipif(not dist.is_available(), reason="torch.distributed is unavailable")
+@pytest.mark.skipif(not _FTS_AVAILABLE, reason="the tensor-parallel plan is finetuning-scheduler's")
+def test_two_rank_expert_tp_splits_each_declared_layout_like_one_process(tmp_path):
+    """``'expert_tp'`` splits experts modules of every layout transformers' experts decorator declares (gate and up
+    concatenated or interleaved, the stacked weights transposed or not), through the module's own forward and
+    transformers' ``grouped_mm`` kernel: the output, the inputs' gradients and the weights' whole gradients are the
+    whole module's.
+
+    The control, slicing each packed weight as the other layout, breaks the output.
+    """
+
+    def launch(out_dir: Path, *extra: str) -> list[dict]:
+        out_dir.mkdir()
+        env = {k: v for k, v in os.environ.items() if k not in ("WORLD_SIZE", "RANK", "LOCAL_RANK")}
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        env["PYTHONPATH"] = os.pathsep.join(p for p in (str(REPO_ROOT), env.get("PYTHONPATH")) if p)
+        worker = [str(EXPERT_TP_WORKER), "--out-dir", str(out_dir), *extra]
+        cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", "2", *worker]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
+        assert proc.returncode == 0, f"expert tp run failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
+        return [json.loads((out_dir / f"rank{rank}.json").read_text(encoding="utf-8")) for rank in range(2)]
+
+    for record in launch(tmp_path / "split"):
+        assert len(record) == 8
+        for case, diffs in record.items():
+            assert max(diffs.values()) < 1e-5, (case, diffs)
+    for record in launch(tmp_path / "control", "--control", "layout"):
+        assert all(diffs["output"] > 1e-2 for diffs in record.values())
+
+
+@pytest.fixture(scope="module")
+def tiny_inkling_checkpoint(tmp_path_factory):
+    pytest.importorskip("transformers.models.inkling2_loop", reason="Inkling 2 Mini's classes are transformers 5.24's")
+    path = tmp_path_factory.mktemp("tiny_inkling")
+    _tiny_inkling().save_pretrained(path)
+    return path
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="two gloo ranks under torch.distributed.run, on Linux only")
+@pytest.mark.skipif(not dist.is_available(), reason="torch.distributed is unavailable")
+@pytest.mark.skipif(not _FTS_AVAILABLE, reason="the tensor-parallel plan is finetuning-scheduler's")
+def test_two_rank_tp_default_plan_splits_hf_experts_like_one_process(tiny_inkling_checkpoint, tmp_path):
+    """With no ``tp_plan``, a Hugging Face mixture-of-experts model is split by the plan transformers declares for
+    it: each rank holds a slice of every expert's intermediate dimension, and the split model computes, steps and
+    trains an intervention on a decoder layer's output as the whole one does.
+
+    Each rank's slice of the packed gate and up projections holds both, so the parameter's ``full_tensor()`` is the
+    packed weight and ``distribute_tensor`` (which loads a meta-built model) cuts the same slice from it. Two controls
+    must break the agreement: slicing the packed weight contiguously, which hands one rank only gate rows, and leaving
+    each rank's gradient of the experts' inputs its own.
+    """
+    experts = [f"model.model.layers.{i}.mlp.experts.{w}" for i in range(6) for w in ("gate_up_proj", "down_proj")]
+    for record in _launch_tp_hf(tiny_inkling_checkpoint, tmp_path / "hf", "--intervention", "1", "--layouts"):
+        assert record["split_params"] == sorted(experts)
+        for name, layout in record["layouts"].items():
+            assert layout["full_diff"] == 0.0 and layout["cut_matches"], name
+            # `_S(1, 2)`: two sections strided along the projections' dimension; `S(2)`: the intermediate dimension
+            assert layout["placements"] == ["_S(1, 2)" if name.endswith("gate_up_proj") else "S(2)"], name
+        assert record["forward_diff"] < 1e-5
+        assert record["intervention_grad_norm"] > 1e-3 and record["intervention_grad_diff"] < 1e-4
+        assert record["step_effect"] > 0.1 and record["step_diff"] < 1e-4
+    for record in _launch_tp_hf(tiny_inkling_checkpoint, tmp_path / "layout", "--control", "layout"):
+        assert record["forward_diff"] > 1e-2
+    controls = ("--intervention", "1", "--control", "input-gradient")
+    for record in _launch_tp_hf(tiny_inkling_checkpoint, tmp_path / "input_gradient", *controls):
+        assert record["forward_diff"] < 1e-5 and record["intervention_grad_diff"] > 1e-2
+
+
 @pytest.fixture(scope="module")
 def tiny_gemma3_checkpoint(tmp_path_factory):
     """A Gemma 3 checkpoint: its attention normalizes the queries and keys of each head."""
@@ -1828,6 +2033,56 @@ def test_a_model_layout_checkpoint_missing_a_key_is_refused_by_name(tiny_mixtral
         partial, tmp_path / "out", "--arch", "mixtral", "--reference", str(hub), "--loader", "dcp"
     ):
         assert "model.layers.1.mlp.gate.weight" in record["refused"]
+
+
+MIXTRAL_SPLIT = sorted(
+    f"model.model.layers.{i}.{name}"
+    for i in range(2)
+    for name in (
+        *(f"self_attn.{p}_proj.weight" for p in "qkvo"),
+        "mlp.experts.gate_up_proj",
+        "mlp.experts.down_proj",
+    )
+)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="two gloo ranks under torch.distributed.run, on Linux only")
+@pytest.mark.skipif(not dist.is_available(), reason="torch.distributed is unavailable")
+@pytest.mark.skipif(not _FTS_AVAILABLE, reason="the tensor-parallel plan is finetuning-scheduler's")
+def test_two_rank_tp_default_plan_splits_attention_heads_and_experts_together(tiny_mixtral_checkpoints, tmp_path):
+    """A mixture-of-experts model whose declared plan splits attention by heads and its experts' weights (Mixtral)
+    is split both ways, and computes, steps and trains an intervention as the whole one does."""
+    hub, _ = tiny_mixtral_checkpoints
+    for record in _launch_tp_hf(hub, tmp_path / "hf", "--intervention", "0", "--layouts"):
+        assert record["split_params"] == MIXTRAL_SPLIT
+        assert all(layout["full_diff"] == 0.0 and layout["cut_matches"] for layout in record["layouts"].values())
+        assert record["forward_diff"] < 1e-5
+        assert record["intervention_grad_norm"] > 1e-3 and record["intervention_grad_diff"] < 1e-4
+        assert record["step_effect"] > 0.1 and record["step_diff"] < 1e-4
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="two gloo ranks under torch.distributed.run, on Linux only")
+@pytest.mark.skipif(not dist.is_available(), reason="torch.distributed is unavailable")
+@pytest.mark.skipif(not _FTS_AVAILABLE, reason="the tensor-parallel plan is finetuning-scheduler's")
+@pytest.mark.parametrize("loader", ["rank0", "dcp"])
+def test_a_meta_built_mixture_of_experts_is_split_then_loaded(tiny_mixtral_checkpoints, tmp_path, loader):
+    """A mixture-of-experts model built on the meta device and split by its default plan loads each rank's slices
+    of the stacked expert weights, the packed gate and up projections' included, from rank 0's copy or from the
+    files, and computes and trains what one process does.
+
+    The control reads the packed weight through the checkpoint reader, which reads one contiguous block per rank, so it
+    loads the wrong slices of the gate and up projections without an error.
+    """
+    hub, own = tiny_mixtral_checkpoints
+    extra = ("--arch", "mixtral", "--placement", "tp", "--loader", loader, "--reference", str(hub), "--train-step")
+    for record in _launch_meta(own if loader == "dcp" else hub, tmp_path / "out", *extra):
+        assert record.get("refused") is None and record["split_params"] == MIXTRAL_SPLIT
+        assert record["max_abs_diff"] < 1e-5
+        assert record["step_diff"] < 1e-5 and record["step_effect"] > 0.01
+        assert record["held_numel"] < 0.75 * record["whole_numel"]
+    if loader == "dcp":
+        for record in _launch_meta(own, tmp_path / "control", *extra, "--no-strided-read"):
+            assert record["max_abs_diff"] > 1e-3
 
 
 class TestModelLayoutDecision:

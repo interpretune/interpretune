@@ -105,6 +105,9 @@ def main() -> None:
     parser.add_argument("--latent-unit", action="store_true", help="make the attached latent model its own FSDP2 unit")
     parser.add_argument("--placement", default="fsdp2", choices=("fsdp2", "tp"))
     parser.add_argument("--train-step", action="store_true", help="one SGD step after loading, against one process")
+    parser.add_argument(
+        "--no-strided-read", action="store_true", help="the control: read strided splits through the checkpoint reader"
+    )
     args = parser.parse_args()
 
     from transformers import GPT2LMHeadModel, LlamaForCausalLM, MixtralForCausalLM
@@ -122,6 +125,10 @@ def main() -> None:
     run = resolve_placement(args.placement)
     assert run is not None
     init_process_group(run)
+    if args.no_strided_read:
+        import interpretune.runners.distributed as distributed
+
+        distributed._strided = lambda param: False
     archs = {
         "gpt2": (GPT2LMHeadModel, "GPT2Block"),
         "llama": (LlamaForCausalLM, "LlamaDecoderLayer"),
