@@ -72,6 +72,8 @@ META_INIT_SOURCE = "_meta_init_source"
 # the attribute holding the local directory of safetensors files every rank reads its own shards from
 # (`HFFromPretrainedConfig.meta_init_load: dcp`)
 META_INIT_CHECKPOINT = "_meta_init_checkpoint"
+# set on a parameter FSDP2 leaves out whose gradient a hook averages across ranks (`_average_thawed_gradients`)
+_GRADIENT_AVERAGED = "_it_gradient_averaged"
 
 
 @dataclass
@@ -91,6 +93,8 @@ class DistributedRun:
         shard_lockstep: Whether the ranks of one shard group take the same batches and make every call together, as
             the analysis runner needs (its steps make data-dependent numbers of calls, so ranks whose collectives must
             match cannot take different batches). The core loops leave it off, so every rank takes its own data.
+        plain_params: Whether the placement left some parameters plain tensors beside FSDP2's ``DTensor``\\ s (frozen
+            or unloaded weights under ``ddp``), so an optimizer group can hold both kinds (see :func:`step_per_tensor`).
     """
 
     placement: str
@@ -101,6 +105,7 @@ class DistributedRun:
     mesh: Any = field(default=None, repr=False)
     shard_size: int = 1
     shard_lockstep: bool = False
+    plain_params: bool = False
 
     @property
     def data_parallel(self) -> bool:
@@ -870,8 +875,14 @@ def place_module(
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.fsdp import fully_shard
 
-    on_meta = meta_built(module)
-    local = [str(rank_device(run))] if on_meta else sorted({str(param.device) for param in module.parameters()})
+    from interpretune.utils.materialize import FROM_CHECKPOINT, unloaded_parameters
+
+    unloaded = {id(param) for param in unloaded_parameters(module)}
+    if unloaded:
+        _refuse_materialized_placement(run, fsdp_plan, fsdp_default_kwargs)
+    on_meta = False if unloaded else meta_built(module)
+    held = [param for param in module.parameters() if id(param) not in unloaded]
+    local = [str(rank_device(run))] if on_meta else sorted({str(param.device) for param in held})
     per_rank: list[Any] = [None] * run.world_size
     dist.all_gather_object(per_rank, local)
     run.devices = _check_devices(per_rank, run.placement)
@@ -886,8 +897,10 @@ def place_module(
     units = _resolve_plan(module, fsdp_plan, fsdp_default_kwargs, run.placement)
     if not on_meta:
         with torch.no_grad():
-            for tensor in [*module.parameters(), *module.buffers()]:
-                dist.broadcast(tensor, src=0)
+            for tensor in [*held, *module.buffers()]:
+                # a `materialize` build read these from the same checkpoint files on every rank
+                if not getattr(tensor, FROM_CHECKPOINT, False):
+                    dist.broadcast(tensor, src=0)
     # copied before sharding, which replaces the parameters and, for a meta-built module, discards their values
     kept_params = {n: p.detach().clone() for n, p in _beside_load_target(module).items()} if on_meta else {}
     device_type = torch.device(run.devices[run.rank]).type
@@ -904,6 +917,9 @@ def place_module(
             shard_model(module, mesh, units, default_kwargs=fsdp_default_kwargs)
         except FTSConfigurationError as err:
             raise MisconfigurationException(str(err)) from err
+    elif left_out := _left_out_of_fsdp(module, run, unloaded, on_meta):
+        fully_shard(module, mesh=mesh, ignored_params=left_out)
+        run.plain_params = True
     else:
         fully_shard(module, mesh=mesh)
     run.mesh = mesh
@@ -911,6 +927,68 @@ def place_module(
     if on_meta:
         _fill_meta_built(module, run, kept_params, _meta_offloads(units, fsdp_default_kwargs))
     _refresh_tensor_references(module)
+
+
+def _refuse_materialized_placement(
+    run: DistributedRun, fsdp_plan: Mapping[str, Any] | None, fsdp_default_kwargs: Mapping[str, Any] | None
+) -> None:
+    """Refuse placing a ``materialize`` build other than as ``ddp`` with one FSDP2 unit: its unloaded weights are
+    on the meta device, which neither a split nor a shard of them could fill."""
+    if run.placement != "ddp":
+        raise MisconfigurationException(
+            f"A model built with `materialize` is placed with 'single' or 'ddp', not '{run.placement}': its unloaded"
+            " modules hold no weights to shard or split."
+        )
+    if fsdp_plan or fsdp_default_kwargs:
+        raise MisconfigurationException(
+            "Under 'ddp', a model built with `materialize` is one FSDP2 unit managing only its trainable tensors (its"
+            " frozen and unloaded weights stay out of FSDP2), so `fsdp_plan` and `fsdp_default_kwargs` do not apply."
+        )
+
+
+def _left_out_of_fsdp(
+    module: torch.nn.Module, run: DistributedRun, unloaded: set[int], on_meta: bool
+) -> set[torch.nn.Parameter]:
+    """The parameters a ``ddp`` placement without a plan leaves out of FSDP2: weights a ``materialize`` build left
+    unloaded and, when each replica is one rank, every weight frozen when the module is placed.
+
+    FSDP2 over a shard dimension of one rank still copies each parameter it manages into a fresh unsharded buffer on
+    every pass, so a frozen model placed whole would pay a device-local copy of each layer it runs per forward and
+    backward. Left out, a frozen weight is a plain tensor every rank holds whole, and only the trainable tensors are
+    managed. Each one gets a gradient-averaging hook, so a schedule that thaws it later keeps one replica. Under HSDP
+    (``fsdp_shard_size`` above one) frozen weights stay managed, since sharding them within a replica is the memory the
+    larger shard dimension was asked for. A ``meta_init`` build keeps them managed too: it is filled after sharding,
+    by a load that has only been shown to fill the tensors FSDP2 manages.
+    """
+    if run.placement != "ddp":
+        return set()
+    left_out = {param for param in module.parameters() if id(param) in unloaded}
+    if run.shard_size == 1 and not on_meta:
+        frozen = [param for param in module.parameters() if id(param) not in unloaded and not param.requires_grad]
+        _average_thawed_gradients(frozen)
+        left_out.update(frozen)
+    return left_out
+
+
+def _average_thawed_gradients(params: Sequence[torch.nn.Parameter]) -> None:
+    """Average across ranks the gradient of each of ``params`` (frozen weights FSDP2 leaves out), for a schedule that
+    thaws one later: FSDP2 would never reduce it, and the ranks' replicas would train apart with no error.
+
+    The hook is on the gradient of each backward pass, as :func:`_sum_partial_gradients`'s is.
+    """
+    import torch.distributed as dist
+
+    def averaged(grad: torch.Tensor) -> torch.Tensor:
+        total = grad.clone()  # a hook must not change the gradient it is given
+        dist.all_reduce(total)  # gloo has no average, so sum and divide
+        return total / dist.get_world_size()
+
+    for param in params:
+        trainable = param.requires_grad
+        param.requires_grad_(True)  # a frozen tensor takes no hook, and keeps one it has
+        param.register_hook(averaged)
+        setattr(param, _GRADIENT_AVERAGED, True)
+        param.requires_grad_(trainable)
 
 
 def _partial_gradient_params(module: torch.nn.Module, styles: Mapping[str, Any]) -> dict[str, torch.nn.Parameter]:
@@ -1070,31 +1148,67 @@ def _gather_activation_splices(module: torch.nn.Module) -> None:
 
 
 def step_per_tensor(optimizers: Iterable[Any], run: DistributedRun | None) -> None:
-    """Under ``tp``, have each optimizer step its parameters one tensor at a time.
+    """Under ``tp``, or ``ddp`` with weights left out of FSDP2, have each optimizer step its parameters one tensor
+    at a time.
 
     The layers a plan splits hold ``DTensor`` parameters and the rest plain tensors, and a parameter group can hold
-    both. torch's multi-tensor (``foreach``) and fused kernels, the default for CUDA parameters, take a group's tensors
-    in one call, which ``DTensor`` refuses when it mixes the two kinds. So ``foreach`` is turned off on every group and
-    on the optimizer's defaults, which the groups a tuning scheduler adds at a phase transition take. Other placements
-    are left alone: under them every parameter is a ``DTensor``.
+    both. So can one under ``ddp`` once a weight left out of FSDP2 (frozen when the module was placed) is thawed.
+    torch's multi-tensor (``foreach``) and fused kernels, the default for CUDA parameters, take a group's tensors in one
+    call, which ``DTensor`` refuses when it mixes the two kinds. So ``foreach`` is turned off on every group and on the
+    optimizer's defaults, which the groups a tuning scheduler adds at a phase transition take. Other placements are
+    left alone: under them every parameter is a ``DTensor``.
 
     Raises:
         MisconfigurationException: An optimizer asks for ``foreach`` or ``fused`` explicitly.
     """
-    if run is None or run.placement != "tp":
+    if run is None or not (run.placement == "tp" or run.plain_params):
         return
+    kinds = "split (DTensor)" if run.placement == "tp" else "FSDP2-managed (DTensor)"
     for optimizer in optimizers:
         for where, group in (("defaults", optimizer.defaults), *enumerate(optimizer.param_groups)):
             for kernel in ("foreach", "fused"):
                 if group.get(kernel):
                     where = where if where == "defaults" else f"parameter group {where}"
                     raise MisconfigurationException(
-                        f"{type(optimizer).__name__} asks for `{kernel}=True` ({where}), but under placement 'tp' a"
-                        " parameter group can hold split (DTensor) and whole parameters, which those kernels cannot"
-                        f" take in one call: leave `{kernel}` unset."
+                        f"{type(optimizer).__name__} asks for `{kernel}=True` ({where}), but under placement"
+                        f" '{run.placement}' a parameter group can hold {kinds} and whole parameters, which those"
+                        f" kernels cannot take in one call: leave `{kernel}` unset."
                     )
             if "foreach" in group:
                 group["foreach"] = False
+
+
+def refuse_unsynchronized(module: torch.nn.Module, optimizers: Iterable[Any], run: DistributedRun | None) -> None:
+    """Refuse, under a data-parallel placement, an optimizer that would step a parameter nothing synchronizes
+    across ranks.
+
+    Each rank computes its gradients on its own share of the data, so a trained parameter must either be managed by
+    FSDP2 (a ``DTensor``, whose gradient it reduces) or carry the averaging hook a ``ddp`` placement gives the frozen
+    weights it leaves out, which a later phase may thaw. A parameter created after placement (an intervention attached
+    once the runner placed the module) has neither, and each rank would train its own copy of it with no error.
+    Weights on the meta device (unloaded by ``materialize``) cannot train, since their modules refuse calls, so they
+    pass.
+
+    Raises:
+        MisconfigurationException: An optimizer holds a parameter that is neither FSDP2-managed nor gradient-averaged.
+    """
+    if run is None or not run.data_parallel:
+        return
+    names = {id(param): name for name, param in module.named_parameters(remove_duplicate=False)}
+    loose = [
+        names.get(id(param), f"an unnamed {tuple(param.shape)} parameter")
+        for optimizer in optimizers
+        for group in optimizer.param_groups
+        for param in group["params"]
+        if type(param).__name__ != "DTensor" and not param.is_meta and not getattr(param, _GRADIENT_AVERAGED, False)
+    ]
+    if loose:
+        shown = ", ".join(loose[:5]) + (f" and {len(loose) - 5} more" if len(loose) > 5 else "")
+        raise MisconfigurationException(
+            f"Under placement '{run.placement}' these parameters would train without their gradients being synchronized"
+            f" across ranks, so each rank would train its own copy: {shown}. FSDP2 manages only parameters that existed"
+            " when the module was placed: attach them before the runner is built."
+        )
 
 
 def _offloads(kwargs: Mapping[str, Any] | None) -> bool:

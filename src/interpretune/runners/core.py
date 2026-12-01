@@ -19,6 +19,7 @@ from interpretune.runners.distributed import (
     place_module,
     rank_device,
     reduce_metrics,
+    refuse_unsynchronized,
     resolve_placement,
     step_per_tensor,
 )
@@ -899,6 +900,7 @@ class SessionRunner:
         )
         it_configure_optimizers(self.run_cfg.module)
         step_per_tensor(self.run_cfg.module.optimizers or (), self.dist_run)
+        refuse_unsynchronized(self.run_cfg.module, self.run_cfg.module.optimizers or (), self.dist_run)
 
     def it_session_end(self):
         """Dispatch any phase-specific session end hooks."""
