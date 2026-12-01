@@ -86,6 +86,7 @@ def test_an_intervention_address_at_a_global_point_expands_to_the_models_hook():
         ({"role": "adapter", "point": POINT}, None, r"\['role'\] have no site meaning here"),
         ({"point": POINT, "units": [3]}, None, r"\['units'\] have no site meaning here"),
         ({"point": POINT, "stack": "vision"}, None, "only the primary block stack is resolved"),
+        ({"point": POINT, "layers": 1, "passes": 2}, None, "only a component map's execution section places"),
         ("layers:1:", None, "names no `point`"),
         ({"point": POINT, "layers": 9}, None, "Layer 9 is outside a stack of 4 blocks"),
         ("@missing", None, "no set is named `@missing`"),
@@ -147,3 +148,29 @@ class TestGradientSitesForTheOp:
 
         with pytest.raises(MisconfigurationException, match=match):
             resolve_gradient_sites(_Module(), sites)
+
+
+@pytest.mark.parametrize(
+    "address, sets, expected",
+    [
+        (f"point:{POINT} & layers:1", None, False),
+        (f"point:{POINT} & layers:1 & passes:2", None, True),
+        ("point:state.active & layers:1", None, True),
+        ("@site", {"site": "point:state.active & layers:1 & passes:3"}, True),
+        (f"point:{POINT} | point:attn.hook_out", None, False),
+        ("not an address ((", None, False),
+    ],
+)
+def test_an_execution_site_is_one_that_sets_passes_or_names_a_point_only_a_map_places(address, sets, expected):
+    from interpretune.analysis.venngram.sites import names_execution_site
+
+    assert names_execution_site(address, sets) is expected
+
+
+def test_an_execution_address_on_a_map_without_an_execution_section_is_refused_by_name():
+    from types import SimpleNamespace
+
+    from interpretune.analysis.venngram.sites import resolve_execution_sites
+
+    with pytest.raises(MisconfigurationException, match="has no `execution` section"):
+        resolve_execution_sites("point:state.active & passes:1", SimpleNamespace(architecture="Plain", execution=None))

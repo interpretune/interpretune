@@ -255,3 +255,92 @@ class TestAnOperandPerBatchRow:
         }
         (spec,) = build_intervention_dict(raw, {hook: [hook]}, {hook: (D,)})[hook]
         assert spec.operand_per_row and spec.positions == (3, 1)
+
+
+class TestOnePositionPerRow:
+    """``row_positions``: each batch row edited at its own one position, in place and on the differentiable
+    path."""
+
+    ROWS = (3, 0)
+
+    def _spec(self, **fields) -> InterventionSpec:
+        torch.manual_seed(1)
+        return InterventionSpec(torch.randn(D), op="add", position_scope="positions", row_positions=self.ROWS, **fields)
+
+    @staticmethod
+    def _changed(before: torch.Tensor, after: torch.Tensor) -> list[tuple[int, ...]]:
+        moved = (after - before).abs().sum(-1) > 0
+        return [tuple(torch.nonzero(moved[row]).flatten().tolist()) for row in range(before.shape[0])]
+
+    def test_each_row_changes_at_its_own_position_alone(self):
+        x = _activation()
+        after = apply_intervention(x.clone(), self._spec(), last_pos=LAST)
+        assert self._changed(x, after) == [(3,), (0,)]
+
+    def test_the_differentiable_path_matches_in_place_and_leaves_the_input_untouched(self):
+        from interpretune.analysis.backends.interventions import apply_op
+
+        x = _activation().requires_grad_(True)
+        before = x.detach().clone()
+        operand = self._spec().intervention_tensor.clone().requires_grad_(True)
+        y = apply_op(x, self._spec()._replace(intervention_tensor=operand))
+        assert torch.equal(x.detach(), before)
+        assert torch.equal(y.detach(), apply_intervention(before.clone(), self._spec(), last_pos=LAST))
+        y.sum().backward()
+        # the operand's gradient counts the edited rows; every activation entry passes its gradient through unchanged
+        assert torch.equal(operand.grad, torch.full((D,), float(BATCH)))
+        assert torch.equal(x.grad, torch.ones_like(x))
+
+    def test_only_the_edited_positions_carry_the_operand_gradient(self):
+        from interpretune.analysis.backends.interventions import apply_op
+
+        x = _activation()
+        operand = torch.randn(D, requires_grad=True)
+        spec = InterventionSpec(operand, op="scale", position_scope="positions", row_positions=self.ROWS)
+        apply_op(x, spec).sum().backward()
+        assert torch.allclose(operand.grad, x[0, 3] + x[1, 0])
+
+    @pytest.mark.parametrize(
+        "fields, match",
+        [
+            ({"row_positions": (3,)}, "1 entries but the batch has 2"),
+            ({"row_positions": (3, SEQ)}, "exceed sequence length"),
+            ({"row_positions": (3, -1)}, "non-negative"),
+            ({"positions": (1,)}, "excludes positions"),
+            ({"position_scope": "all_positions"}, "only valid with position_scope='positions'"),
+        ],
+    )
+    def test_a_malformed_or_conflicting_spec_is_refused_by_name(self, fields, match):
+        from interpretune.analysis.backends.interventions import apply_op
+
+        x = _activation()
+        before = x.clone()
+        with pytest.raises(ValueError, match=match):
+            apply_op(x, self._spec()._replace(**fields))
+        with pytest.raises(ValueError, match=match):
+            apply_intervention(x, self._spec()._replace(**fields), last_pos=LAST)
+        assert torch.equal(x, before)
+
+    def test_a_backend_that_does_not_declare_it_refuses_it(self):
+        from types import SimpleNamespace
+
+        from interpretune.analysis.backends.capabilities import InterventionSupport
+        from interpretune.analysis.backends.interventions import require_intervention_support
+
+        payload = {"intervention_tensor": torch.ones(D), "op": "add", "position_scope": "positions"}
+        raw = {"blocks.0.hook_out": {**payload, "row_positions": list(self.ROWS)}}
+        reads_positions = SimpleNamespace(
+            intervention_support=InterventionSupport(position_scopes={"positions"}, ops={"add"})
+        )
+        with pytest.raises(NotImplementedError, match="does not declare `row_positions`"):
+            require_intervention_support(reads_positions, raw, backend_name="reads-positions")
+        every = SimpleNamespace(intervention_support=InterventionSupport.every())
+        require_intervention_support(every, raw, backend_name="every")
+
+    def test_a_mapping_payload_carries_it_through_canonicalization(self):
+        from interpretune.analysis.backends.interventions import build_intervention_dict
+
+        hook = "blocks.0.hook_out"
+        raw = {hook: {"intervention_tensor": torch.ones(D), "position_scope": "positions", "row_positions": [3, 0]}}
+        (spec,) = build_intervention_dict(raw, {hook: [hook]}, {hook: (D,)})[hook]
+        assert spec.row_positions == (3, 0) and spec.positions is None

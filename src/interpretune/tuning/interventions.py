@@ -118,7 +118,14 @@ class OpIntervention(nn.Module):
             :class:`LearnedOperand` takes) for a :class:`LearnedOperand` starting where the op is the identity (``0``
             for ``add``, ``1 / scale_factor`` for ``scale``).
         scale_factor: A fixed multiplier on the operand (nonzero).
+
+    Attributes:
+        row_positions: ``None`` (the default) to edit every position, or one absolute position per batch row, set by
+            the caller before each forward, to edit each row at that position alone (a run-on readout's read
+            positions, which change from batch to batch). Gradients reach the operand from those positions only.
     """
+
+    row_positions: tuple[int, ...] | None = None
 
     def __init__(self, op: str, operand: nn.Module | int | Sequence[int], scale_factor: float = 1.0) -> None:
         super().__init__()
@@ -139,9 +146,18 @@ class OpIntervention(nn.Module):
         # package, which a configuration import must not pull in
         from interpretune.analysis.backends.interventions import InterventionSpec, PositionScope, apply_op
 
-        spec = InterventionSpec(
-            self.operand(), op=self.op, scale_factor=self.scale_factor, position_scope=PositionScope.ALL_POSITIONS
-        )
+        if self.row_positions is None:
+            spec = InterventionSpec(
+                self.operand(), op=self.op, scale_factor=self.scale_factor, position_scope=PositionScope.ALL_POSITIONS
+            )
+        else:
+            spec = InterventionSpec(
+                self.operand(),
+                op=self.op,
+                scale_factor=self.scale_factor,
+                position_scope=PositionScope.POSITIONS,
+                row_positions=tuple(self.row_positions),
+            )
         return apply_op(x, spec)
 
 
@@ -355,28 +371,32 @@ def attach_intervention(
     if name in held:
         raise ValueError(f"An intervention named {name!r} is already attached; detach it first")
     path, io = site, "output"
+    resolved = None
     if is_site_address(site):
         site_address, units = _unit_splice(root, site, sets)
         if units is not None and (not isinstance(intervention, UnitIntervention) or intervention.unit_indices != units):
             raise ValueError(f"unit site {site!r} requires a UnitIntervention with units {units}")
-        resolved = resolve_site(root, site_address, sets)
+        resolved = resolve_site(root, site_address, sets, passes=units is None)
         path, io = resolved.path, resolved.io
     path = registered_path(root, path)
     target = root.get_submodule(path)
     _require_reachable(root, "interventions", target)
     if (device := _site_device(root, target)) is not None:
         intervention.to(device=device)
-
-    def rewrite(module: nn.Module, args: tuple[Any, ...], output: Any) -> Any:
-        return _with_first(output, intervention(_first(output)))
-
-    def rewrite_input(module: nn.Module, args: tuple[Any, ...]) -> tuple[Any, ...]:
-        return (intervention(args[0]), *args[1:])
-
-    if io == "input":
-        handle = target.register_forward_pre_hook(rewrite_input)
+    if resolved is not None and resolved.call_index is not None:
+        handle = _attach_at_call(root, target, resolved, intervention)
     else:
-        handle = target.register_forward_hook(rewrite)
+
+        def rewrite(module: nn.Module, args: tuple[Any, ...], output: Any) -> Any:
+            return _with_first(output, intervention(_first(output)))
+
+        def rewrite_input(module: nn.Module, args: tuple[Any, ...]) -> tuple[Any, ...]:
+            return (intervention(args[0]), *args[1:])
+
+        if io == "input":
+            handle = target.register_forward_pre_hook(rewrite_input)
+        else:
+            handle = target.register_forward_hook(rewrite)
     held[name] = intervention
     hooks: dict[str, Any] = root.__dict__.setdefault(_HOOKS_ATTR, {})
     sites: dict[str, tuple[str, Literal[False] | FrozenKind]] = root.__dict__.setdefault(_SITES_ATTR, {})
@@ -384,6 +404,81 @@ def attach_intervention(
     sites[name] = (site, frozen)
     root.__dict__.setdefault(_PLACED_ATTR, {})[name] = path
     return intervention
+
+
+class _Handles:
+    """Several hook handles removed as one."""
+
+    def __init__(self, *handles: Any) -> None:
+        self._handles = handles
+
+    def remove(self) -> None:
+        for handle in self._handles:
+            handle.remove()
+
+
+def _read_at(value: Any, path: tuple[Any, ...]) -> Any:
+    """The part of a call's arguments or output that ``path`` names (venngram's ``ExecutionSite.path``)."""
+    for step in path:
+        value = value.select(step.axis, step.index) if hasattr(step, "axis") else value[step]
+    return value
+
+
+def _write_at(value: Any, path: tuple[Any, ...], new: torch.Tensor) -> Any:
+    """``value`` with the part ``path`` names replaced by ``new``, out of place, so gradients reach both."""
+    if not path:
+        return new
+    step, rest = path[0], path[1:]
+    if hasattr(step, "axis"):
+        return torch.select_scatter(
+            value, _write_at(value.select(step.axis, step.index), rest, new), step.axis, step.index
+        )
+    if isinstance(value, (tuple, list)):
+        items = list(value)
+        items[step] = _write_at(items[step], rest, new)
+        return tuple(items) if isinstance(value, tuple) else items
+    raise ValueError(f"cannot write through step {step!r} into a {type(value).__name__}")
+
+
+def _attach_at_call(root: nn.Module, target: nn.Module, resolved: Any, intervention: nn.Module) -> _Handles:
+    """Hook ``target`` so ``intervention`` edits only its ``resolved.call_index``-th call in each forward.
+
+    The count restarts when the model the component map describes begins a forward, so each forward is one pass through
+    the map's timeline. Gradient checkpointing is refused at that point: recomputing a checkpointed segment calls its
+    modules again during the backward pass, outside the forward's call order, so the recomputed call would not be edited
+    and its gradient would be the unedited model's.
+    """
+    model = root.get_submodule(registered_path(root, resolved.model_path))
+    calls = {"n": 0}
+    index, read_path = resolved.call_index, resolved.read_path
+
+    def restart(module: nn.Module, args: tuple[Any, ...]) -> None:
+        if getattr(module, "is_gradient_checkpointing", False) and torch.is_grad_enabled():
+            raise RuntimeError(
+                f"An intervention bound to one call of {resolved.path} (call {index}) cannot run under gradient "
+                "checkpointing: recomputation calls the module again outside the forward's call order"
+            )
+        calls["n"] = 0
+
+    def this_call() -> bool:
+        n = calls["n"]
+        calls["n"] = n + 1
+        return n == index
+
+    def rewrite(module: nn.Module, args: tuple[Any, ...], output: Any) -> Any:
+        if not this_call():
+            return output
+        return _write_at(output, read_path, intervention(_read_at(output, read_path)))
+
+    def rewrite_input(module: nn.Module, args: tuple[Any, ...]) -> tuple[Any, ...] | None:
+        if not this_call():
+            return None
+        return _write_at(args, read_path, intervention(_read_at(args, read_path)))
+
+    reset = model.register_forward_pre_hook(restart)
+    if resolved.io == "input":
+        return _Handles(reset, target.register_forward_pre_hook(rewrite_input))
+    return _Handles(reset, target.register_forward_hook(rewrite))
 
 
 def detach_intervention(root: nn.Module, name: str) -> nn.Module:
