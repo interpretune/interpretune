@@ -160,3 +160,25 @@ class MyFoldsModule(MyModule):
 The copies agree with separate fits per optimizer step: anything paced by epochs follows the zipped loader's epochs,
 and a model with active dropout draws one random stream for all the rows, so pace these fits by steps and run the frozen
 model without dropout.
+
+### One fit per device
+
+When the copies do not fit one pass (or a fit should keep its own process), run the fits side by side instead:
+`interpretune.runners.fits.dispatch_fits` runs each fit as its own process with `CUDA_VISIBLE_DEVICES` set to its
+slot, one fit per device at a time. A fit is a command line plus an output directory, so the same dispatcher runs an
+interpretune CLI fit or a component's script, and each output directory receives the fit's `fit.log` and
+`fit_record.json` (its command, devices, start, end and exit status):
+
+```yaml
+# python -m interpretune.runners.fits folds.yaml
+devices: ["0", "1"]
+fits:
+  - {name: fold0, argv: [python, fit.py, --fold, "0", --out, runs/fold0], output_dir: runs/fold0}
+  - {name: fold1, argv: [python, fit.py, --fold, "1", --out, runs/fold1], output_dir: runs/fold1}
+  - {name: all_rows, argv: [python, fit.py, --out, runs/all_rows], output_dir: runs/all_rows, devices: 2}
+```
+
+A fit whose executed layers span two devices asks for `devices: 2` and takes a pair. Fits start in the order given, and
+a fit waiting for its devices holds back the ones after it, so a two-device fit is never starved. A fit asking for more
+devices than there are is refused before anything starts; a failed fit is recorded, the others run on, and the command
+exits non-zero naming it.

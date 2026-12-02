@@ -111,6 +111,9 @@ ignore:
   - src/interpretune/utils/notebook_config.py
   - src/interpretune/utils/schema_validation.py
   - src/interpretune/utils/requirements.py
+  # the fit dispatcher starts processes and assigns them device ids; it never touches a device itself, and its tests
+  # run a stub fit on CPU
+  - src/interpretune/runners/fits.py
   # the notebook harness (all but `sessions.py`, which the jlens area names), the analysis-injection machinery and the
   # Neuronpedia extension: on a GPU only the example notebooks exercise them, and those notebooks and their tests live
   # in interpretune/examples, which runs them against its pinned interpretune revision; their CPU tests here run on the
