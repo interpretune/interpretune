@@ -14,6 +14,7 @@ from interpretune.tuning.remote import (
     check_role,
     run_remote_chunk,
 )
+from interpretune.tuning.remote_schedule import compile_remote_schedule
 
 
 def _params(seed: int = 0) -> dict[str, torch.Tensor]:
@@ -279,6 +280,154 @@ class TestSessionChunk:
     def test_an_unknown_optimizer_is_refused(self, tiny_lm):
         with pytest.raises(RemoteTuningRefusal, match="not a torch.optim optimizer"):
             run_remote_chunk(tiny_lm, _initial(), _batches(1), _apply, _loss, optimizer="Nope", remote=False)
+
+    def test_activation_placement_refuses_a_meta_device(self, tiny_lm):
+        with pytest.raises(ValueError, match="needs a real device"):
+            run_remote_chunk(
+                tiny_lm,
+                _initial(),
+                _batches(1),
+                _apply,
+                _loss,
+                activation_device=lambda _: torch.device("meta"),
+                remote=False,
+            )
+
+
+def _activation_device(model):
+    return model.transformer.h[0].output.device
+
+
+def _apply_two_roles(model, params):
+    _apply(model, params)
+    site = model.transformer.h[1]
+    site.output = site.output + params["adapter:offset"]
+
+
+def _role_schedule():
+    return {
+        0: {"params": ["role:intervention:steer"], "max_transition_step": 2},
+        1: {"params": ["role:adapter"]},
+    }
+
+
+def _two_role_params():
+    return {"intervention:steer": torch.zeros(D_MODEL), "adapter:offset": torch.zeros(D_MODEL)}
+
+
+def _fts_oracle(lm, batches):
+    from functools import partial
+
+    from finetuning_scheduler import TuningScheduler
+    from venngram.tuning import CanonicalView
+
+    roles = {"steer": "intervention:steer", "offset": "adapter:offset"}
+    model = lm._module
+    root = torch.nn.Module()
+    trainables = {name: torch.nn.Parameter(torch.zeros(D_MODEL)) for name in roles}
+    for name, tensor in trainables.items():
+        root.register_parameter(name, tensor)
+    root.tunable_view = CanonicalView(root, roles)
+    scheduler = TuningScheduler(
+        root,
+        _role_schedule(),
+        optimizer=partial(torch.optim.AdamW, lr=0.1),
+        base_max_lr=0.1,
+    )
+    scheduler.setup()
+    hooks = [
+        model.transformer.h[depth].register_forward_hook(lambda m, args, out, n=name: out + trainables[n])
+        for depth, name in enumerate(roles)
+    ]
+    snapshots = []
+    try:
+        for batch in batches:
+            active = tuple(role for name, role in roles.items() if trainables[name].requires_grad)
+            loss = model(batch).logits[:, -1, 7].mean()
+            loss.backward()
+            scheduler.optimizer.step()
+            scheduler.optimizer.zero_grad()
+            scheduler.step_end()
+            moments = {role: scheduler.optimizer.state.get(trainables[name], {}) for name, role in roles.items()}
+            snapshots.append(
+                (
+                    loss.item(),
+                    active,
+                    {role: trainables[name].detach().clone() for name, role in roles.items()},
+                    {
+                        role: {name: tensor.clone() for name, tensor in states.items()}
+                        for role, states in moments.items()
+                    },
+                )
+            )
+    finally:
+        for hook in hooks:
+            hook.remove()
+        model.zero_grad(set_to_none=True)
+    return snapshots
+
+
+class TestFixedStepSchedule:
+    @pytest.mark.parametrize("chunk_size", [1, 2])
+    @pytest.mark.parametrize("remote", [False, "local"])
+    def test_compiled_schedule_matches_fts_across_phases_and_resume(self, tiny_lm, chunk_size, remote):
+        batches = _batches(4)
+        params = _two_role_params()
+        plan = compile_remote_schedule(_role_schedule(), "tiny-gpt2", "local", params, total_steps=4, lr=0.1)
+        base = {name: value.clone() for name, value in tiny_lm._module.state_dict().items()}
+        expected = _fts_oracle(tiny_lm, batches)
+        assert [row[1] for row in expected] == [
+            ("intervention:steer",),
+            ("intervention:steer",),
+            ("intervention:steer", "adapter:offset"),
+            ("intervention:steer", "adapter:offset"),
+        ]
+        state = RemoteChunkState(plan.identity, 0, 0, params)
+        for offset in range(0, len(batches), chunk_size):
+            state, losses = plan.run_chunk(
+                tiny_lm,
+                state,
+                batches[offset : offset + chunk_size],
+                _apply_two_roles,
+                _loss,
+                activation_device=_activation_device,
+                remote=remote,
+            )
+            end = offset + chunk_size
+            assert losses == pytest.approx([row[0] for row in expected[offset:end]], abs=1e-6)
+            _, _, weights, moments = expected[end - 1]
+            assert (state.step, state.data_cursor) == (end, end)
+            for index, role in enumerate(params):
+                torch.testing.assert_close(state.params[role], weights[role])
+                torch.testing.assert_close(state.optimizer_state["state"].get(index, {}), moments[role])
+            state = RemoteChunkState.from_portable(state.to_portable())
+        assert state.params["adapter:offset"].norm() > 0
+        assert all(torch.equal(value, tiny_lm._module.state_dict()[name]) for name, value in base.items())
+
+    def test_refuses_a_chunk_crossing_a_phase_or_using_another_plan(self):
+        params = _two_role_params()
+        schedule = _role_schedule()
+        first = compile_remote_schedule(schedule, "tiny-gpt2", "local", params, total_steps=4, lr=0.1)
+        other = compile_remote_schedule(schedule, "tiny-gpt2", "local", params, total_steps=4, lr=0.2)
+        initial = RemoteChunkState(first.identity, 0, 0, params)
+        with pytest.raises(RemoteTuningRefusal, match="before step 2"):
+            first.run_chunk(None, initial, _batches(3), _apply_two_roles, _loss, activation_device=_activation_device)
+        with pytest.raises(RemoteTuningRefusal, match="does not match"):
+            other.run_chunk(None, initial, _batches(1), _apply_two_roles, _loss, activation_device=_activation_device)
+
+    @pytest.mark.parametrize(
+        ("phase", "reason"),
+        [
+            ({"params": ["role:base"]}, "role:base"),
+            ({"params": ["role:intervention:unknown"]}, "unknown"),
+            ({"params": ["role:adapter"], "refreeze": ["role:intervention"]}, "refreeze"),
+            ({"params": ["role:adapter"], "lr": 0.001}, "unsupported settings"),
+            ({"params": ["role:adapter"], "max_transition_step": 0}, "final phase"),
+        ],
+    )
+    def test_refuses_an_unsupported_schedule(self, phase, reason):
+        with pytest.raises(RemoteTuningRefusal, match=reason):
+            compile_remote_schedule({0: phase}, "tiny-gpt2", "local", _two_role_params(), total_steps=4)
 
 
 class SubprocessBackend:
