@@ -53,7 +53,9 @@ class CircuitTracerConfig(ITSerializableCfg):
     """Hold attention patterns constant during attribution, so each edge is an exact direct effect.
 
     ``False`` on supported backends also credits nodes for changing where attention looks, which makes
-    each edge a first-order derivative. The regime is recorded on the graph and survives storage and pruning.
+    each edge a first-order derivative. The regime is recorded on the graph and survives storage and pruning. Keep
+    the default for circuits and pruning: a live graph is a diagnostic, not a more faithful circuit (measurements in
+    ``docs/circuit_tracer_backend_support.md``, "Which regime for which question").
     """
     freeze_attention: bool = True
     """Hold every norm scale constant during attribution, query and key norms included.
