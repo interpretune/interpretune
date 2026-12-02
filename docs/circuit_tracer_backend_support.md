@@ -85,6 +85,24 @@ effect: it is the first-order derivative of one, which also credits what moves t
 Validate such a graph in the matching regime. The regime is recorded on the graph as `attribution_regime` and in the
 batch as `graph_attribution_regime_json`, and it survives storage and pruning.
 
+**Which regime for which question.** Keep the frozen default for circuits and pruning. A live graph is a diagnostic:
+it shows which credit moves with where attention looks, and head loadings take the same options as a first-order mode.
+It is not a more faithful circuit, and not the way to predict what an edit will do. The author of
+[decoderesearch/circuit-tracer#123](https://github.com/decoderesearch/circuit-tracer/pull/123), which proposed the same
+two options upstream, measured both on GPT-2 small and Gemma-2-2B and then withdrew the PR:
+
+- In a pre-registered test over 60 held-out prompts, circuits pruned from a graph with patterns and norms both live
+  kept less of the behaviour under ablation than circuits pruned from the frozen graph, and came out larger. The area
+  under the faithfulness curve was 0.562 against 0.595 with a cross-layer transcoder, and 0.393 against 0.442 with
+  per-layer transcoders.
+- For predicting the effect of a feature intervention, the live graph's rank correlation with the measured effect (0.36
+  to 0.53) beat the frozen graph's (0.20 to 0.27), but fell far short of attribution patching through the real model
+  with nothing detached (0.95). That linearization is what `intervention_first_order_check` reports for an applied
+  intervention.
+
+A graph with live patterns and frozen norms, the form the attention-attribution example builds, was not among the
+measured arms ([interpretune#1320](https://github.com/interpretune/interpretune/issues/1320)).
+
 **Head loadings: where one prompt's edges pass.** `head_loadings` splits every edge into one target, given as
 `head_target`, across the heads of each attention layer in `head_layers` (default every layer), plus a bypass that
 does not pass through that layer's attention. For source node $i$, with edge $e_i$ and part $e_{\ell h i}$ through head
