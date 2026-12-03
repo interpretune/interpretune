@@ -220,17 +220,9 @@ def _hf_site(root: nn.Module, prefix: str, model: nn.Module, hook: str) -> Resol
     from interpretune.analysis.backends.hook_mapping import HookNameResolver
 
     resolver = HookNameResolver(_architecture(model))
-    path, io = resolver.resolve(hook)
+    path, io = resolver.resolve(hook)  # refuses a layer that runs several times in one forward
     if io not in ("input", "output"):
         raise ValueError(f"Site {hook!r} resolves to {io!r} on {resolver.architecture}, not a module input or output")
-    execution = getattr(resolver.component_map, "execution", None)
-    if execution is not None and hook.startswith("blocks."):
-        layer = int(hook.split(".")[1])
-        if (runs := sum(1 for visit in execution.visits if visit.layer == layer)) > 1:
-            raise ValueError(
-                f"Site {hook!r}: layer {layer} of {resolver.architecture} runs {runs} times in one forward, so its "
-                "module would be edited on every pass; name one pass with `passes:` (and the execution map's point)"
-            )
     return ResolvedSite(f"{prefix}.{path}" if path else prefix, io, hook)
 
 

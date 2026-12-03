@@ -302,6 +302,22 @@ class HookNameResolver:
             f"Supported hooks: {self.supported_hooks}"
         )
 
+    def _require_single_call(self, tl_hook_name: str, layer: int) -> None:
+        """Refuse a block-relative hook on a layer that runs several times in one forward (a looped model's core).
+
+        A hook name names every call of its module, and on such a layer the backends disagree about which call that
+        is: nnsight's ``.output`` reads the first, a torch hook fires on each. An execution-site address selects one.
+        """
+        execution = getattr(self._cmap, "execution", None)
+        if execution is None or layer < 0:
+            return
+        if (runs := sum(1 for visit in execution.visits if visit.layer == layer)) > 1:
+            raise ValueError(
+                f"Hook {tl_hook_name!r}: layer {layer} of {self._architecture} runs {runs} times in one forward, and a "
+                "hook name names every call of its module (nnsight reads only the first); name one pass with an "
+                f"execution-site address (`point:<point> & layers:{layer} & passes:<pass>`)"
+            )
+
     def _require_layer_shape(self, base_name: str, layer: int) -> None:
         """A block-relative point needs a layer and a global point must not carry one.
 
@@ -360,10 +376,12 @@ class HookNameResolver:
             or ``"output"``.
 
         Raises:
-            ValueError: If the hook name cannot be parsed or the base hook is not supported.
+            ValueError: If the hook name cannot be parsed, the base hook is not supported, or its layer runs several
+                times in one forward.
         """
         layer, base_name, _ = self.parse_hook_name(tl_hook_name)
         self._require_mapped(base_name, layer)
+        self._require_single_call(tl_hook_name, layer)
         hook_mapping = self._mapping.hook_mappings[base_name]
         resolved_path = hook_mapping.envoy_path.format(layer=layer)
         return resolved_path, hook_mapping.io_type
@@ -439,10 +457,12 @@ class HookNameResolver:
             :class:`ResolvedHook` with ``module_path``, ``io_type``, and ``tuple_output``.
 
         Raises:
-            ValueError: If the hook name cannot be parsed or the base hook is not supported.
+            ValueError: If the hook name cannot be parsed, the base hook is not supported, or its layer runs several
+                times in one forward.
         """
         layer, base_name, _ = self.parse_hook_name(tl_hook_name)
         self._require_mapped(base_name, layer)
+        self._require_single_call(tl_hook_name, layer)
         hook_mapping = self._mapping.hook_mappings[base_name]
         resolved_path = hook_mapping.envoy_path.format(layer=layer)
         # A measured flag (calibrate_tuple_outputs) beats the static default: the static value
