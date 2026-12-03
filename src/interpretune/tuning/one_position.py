@@ -61,6 +61,18 @@ def _cache_kwarg(model: nn.Module) -> str:
     )
 
 
+def _prefix_logits_kwargs(model: nn.Module) -> dict[str, int]:
+    """Ask the prefix forward for one column of logits when the model's forward takes a count, since the prefix pass
+    keeps only its cache: the full head is a ``(batch, prefix, vocab)`` fp32 tensor (2.3 GiB for three rows of 1,039
+    tokens over Inkling 2 Mini's 201,024, and its logit softcap allocates as much again). A model whose forward takes
+    no count builds the full logits, which is correct but not lean."""
+    params = inspect.signature(model.forward).parameters
+    for name in ("logits_to_keep", "num_logits_to_keep"):
+        if name in params:
+            return {name: 1}
+    return {}
+
+
 def _refuse_checkpointing(model: nn.Module) -> None:
     if getattr(model, "is_gradient_checkpointing", False):
         raise RuntimeError(
@@ -197,7 +209,13 @@ def one_position_batch(
         mask[b, width - p :] = 1
         position_ids[b, width - p :] = torch.arange(p, device=device)
     with torch.no_grad(), context:
-        output = model(input_ids=prefix, attention_mask=mask, position_ids=position_ids, use_cache=True)
+        output = model(
+            input_ids=prefix,
+            attention_mask=mask,
+            position_ids=position_ids,
+            use_cache=True,
+            **_prefix_logits_kwargs(model),
+        )
     cache = fresh_prefix_cache(_returned_cache(output, model))
     read_tokens = torch.stack([tokens[p] for tokens, p in zip(rows, positions)])
     return _read_step(model, cache, read_tokens, positions, mask)
@@ -219,7 +237,7 @@ def row_prefix_cache(
     if prefix_ids.ndim != 1 or not prefix_ids.numel():
         raise ValueError(f"prefix_ids must be one row's nonempty 1D token ids, got shape {tuple(prefix_ids.shape)}")
     with torch.no_grad(), _prefix_context(model, read_edits):
-        output = model(input_ids=prefix_ids[None], use_cache=True)
+        output = model(input_ids=prefix_ids[None], use_cache=True, **_prefix_logits_kwargs(model))
     cache = _returned_cache(output, model)
     fresh_prefix_cache(cache)  # refuse a cache a step could not replay now, not at the first collation
     return cache
