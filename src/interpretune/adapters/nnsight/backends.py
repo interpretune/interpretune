@@ -12,8 +12,9 @@ compatible with analysis op expectations (``items()``, ``keys()``, ``__getitem__
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 import os
 import platform
 from typing import Any, Callable, Literal
@@ -282,6 +283,11 @@ def _written_at_path(value: Any, path: tuple[Any, ...], new: Any) -> Any:
         items[step] = _written_at_path(items[step], rest, new)
         return tuple(items) if isinstance(value, tuple) else items
     raise ValueError(f"cannot write through path step {step!r} into a {type(value).__name__}")
+
+
+def _call_key(site: Any) -> tuple[str, int, str]:
+    """An execution site's call: its module, the index of the call among that module's calls, and the side."""
+    return (site.module, site.call_index, site.hook)
 
 
 def _execution_specs(address: str, value: Any) -> tuple[InterventionSpec, ...]:
@@ -596,8 +602,8 @@ class NNsightModelBackend:
         traced value (and its ``.grad`` in the backward tracer) is the full tensor, and an attached latent model's
         features are traced at its sub-hook.
 
-        ``passes``: :meth:`fwd_w_intervention` binds an execution-site address to
-        its one call with ``tracer.iter``; the gradient path does not, and refuses one.
+        ``passes``: :meth:`fwd_w_intervention` and :meth:`bwd_w_intervention` bind an execution-site address to its
+        one call with ``tracer.iter``.
         """
         return InterventionSupport.every(of=frozenset(FLOWS), passes=True)
 
@@ -1367,13 +1373,46 @@ class NNsightModelBackend:
 
         The component map's ``execution`` section resolves each address to calls (a module, the index of the call
         among that module's own calls in one forward, the side of the call and the path to the activation there), and
-        each edit runs inside ``tracer.iter`` at its call, in the order the forward visits them. A loop layer's module
+        each edit runs inside ``tracer.iter`` at its call, in the order the forward reaches them. A loop layer's module
         runs once per pass, so without the call index an edit would land on the first pass alone. Edits on the same
         side of one call (from several addresses) apply in the mapping's order, each address's specs in sequence.
         """
+        sites = self._execution_sites(interventions.keys(), latent_model_handles)
+        edits = [(site, path, _execution_specs(address, interventions[address])) for address, site, path in sites]
+        pre_logits, order = self._forward_call_order(model, batch, sites)
+        # stable, so edits on one side of one call keep the mapping's order
+        edits.sort(key=lambda edit: order[_call_key(edit[0])])
+        last_pos = int(pre_logits.shape[1] - 1)
+        saved_post_logits: Any = None
+        with model.trace() as tracer:
+            with _invoke_trace(tracer, batch):
+                for site, path, specs in edits:
+                    envoy = _navigate_envoy(model, site.module)
+                    for _ in tracer.iter[site.call_index]:
+                        if site.hook == "output":
+                            base, rest = envoy.output, path
+                        else:
+                            base, rest = envoy.input, path[1:]
+                        act_proxy = _read_at_path(base, rest)
+                        for spec in specs:
+                            act_proxy = apply_intervention(act_proxy, spec, last_pos=last_pos)
+                        if site.hook == "output":
+                            envoy.output = _written_at_path(base, rest, act_proxy)
+                        else:
+                            envoy.input = _written_at_path(base, rest, act_proxy)
+                saved_post_logits = _nnsight.save(model.output.logits)
+        return pre_logits, saved_post_logits
+
+    def _execution_sites(
+        self, addresses: Iterable[Any], latent_model_handles: list[Any] | None
+    ) -> list[tuple[str, Any, tuple[Any, ...]]]:
+        """Each address's calls as ``(address, site, path)``, in the mapping's order, refusing what this backend cannot
+        bind to one call: hook names beside execution-site addresses, latent models, a map with no execution section,
+        and an input path past the first positional argument."""
         from interpretune.analysis.venngram.sites import names_execution_site, resolve_execution_sites
 
-        if hook_names := [key for key in interventions if not (isinstance(key, str) and names_execution_site(key))]:
+        addresses = list(addresses)
+        if hook_names := [key for key in addresses if not (isinstance(key, str) and names_execution_site(key))]:
             raise ValueError(
                 f"the interventions mix execution-site addresses with hook names {hook_names}: edits must run in the "
                 "order the forward reaches them, which this backend orders for one kind of key at a time; pass each "
@@ -1390,9 +1429,8 @@ class NNsightModelBackend:
                 f"{self._resolver.architecture} is mapped by a built-in hook table, which has no execution section to "
                 "place an execution-site address"
             )
-        edits = []
-        for address, value in interventions.items():
-            specs = _execution_specs(address, value)
+        sites = []
+        for address in addresses:
             for site in resolve_execution_sites(address, cmap):
                 path = tuple(site.path)
                 if site.hook == "input" and (not path or path[0] != 0):
@@ -1400,33 +1438,48 @@ class NNsightModelBackend:
                         f"the execution site {address!r} reads {site.module}'s input at {path}; this backend writes a "
                         "call's first positional argument, not another argument"
                     )
-                edits.append((site.visit.step, site, path, specs))
-        # A visit's input and output sites share its step, and the forward reaches the input first: an output edit
-        # ordered before the input edit of its own call leaves nnsight nothing to read. The sort is stable, so edits on
-        # one side of one call keep the mapping's order.
-        edits.sort(key=lambda edit: (edit[0], edit[1].hook != "input"))
+                sites.append((address, site, path))
+        return sites
 
-        pre_logits, _ = self.fwd_w_cache(model=model, batch=batch, names_filter=[])
-        last_pos = int(pre_logits.shape[1] - 1)
-        saved_post_logits: Any = None
-        with model.trace() as tracer:
-            with _invoke_trace(tracer, batch):
-                for _step, site, path, specs in edits:
-                    envoy = _navigate_envoy(model, site.module)
-                    for _ in tracer.iter[site.call_index]:
-                        if site.hook == "output":
-                            base, rest = envoy.output, path
-                        else:
-                            base, rest = envoy.input, path[1:]
-                        act_proxy = _read_at_path(base, rest)
-                        for spec in specs:
-                            act_proxy = apply_intervention(act_proxy, spec, last_pos=last_pos)
-                        if site.hook == "output":
-                            envoy.output = _written_at_path(base, rest, act_proxy)
-                        else:
-                            envoy.input = _written_at_path(base, rest, act_proxy)
-                saved_post_logits = _nnsight.save(model.output.logits)
-        return pre_logits, saved_post_logits
+    def _forward_call_order(
+        self, model: Any, batch: dict[str, Any], sites: Sequence[tuple[str, Any, tuple[Any, ...]]]
+    ) -> tuple[Any, dict[tuple[str, int, str], int]]:
+        """A clean forward's logits, and the rank of each site's call in the order that forward reaches it.
+
+        nnsight serves a call's values in the order the forward produces them, so edits must be requested in that order.
+        The map does not give it: a visit's step is shared by the layer's input, its output and every submodule call
+        inside it, and a site outside the layers has no visit. So torch hooks on the sites' modules record the order
+        during the clean forward. A call that forward never reaches is refused: the map does not describe it.
+        """
+        root = self._get_hf_model(model)
+        order: dict[tuple[str, int, str], int] = {}
+        handles = []
+        for module_path in dict.fromkeys(site.module for _, site, _ in sites):
+            counts = {"input": 0, "output": 0}
+
+            def on_input(module: Any, args: Any, module_path: str = module_path, counts: dict = counts) -> None:
+                order.setdefault((module_path, counts["input"], "input"), len(order))
+                counts["input"] += 1
+
+            def on_output(
+                module: Any, args: Any, output: Any, module_path: str = module_path, counts: dict = counts
+            ) -> None:
+                order.setdefault((module_path, counts["output"], "output"), len(order))
+                counts["output"] += 1
+
+            module = root.get_submodule(module_path)
+            handles += [module.register_forward_pre_hook(on_input), module.register_forward_hook(on_output)]
+        try:
+            pre_logits, _ = self.fwd_w_cache(model=model, batch=batch, names_filter=[])
+        finally:
+            for handle in handles:
+                handle.remove()
+        if missing := [address for address, site, _ in sites if _call_key(site) not in order]:
+            raise ValueError(
+                f"the forward never reached the calls {sorted(set(missing))} select: the component map's execution "
+                f"section places more calls of their modules than {self._resolver.architecture}'s forward makes"
+            )
+        return pre_logits, order
 
     # ------------------------------------------------------------------
     # Protocol: bwd_w_intervention
@@ -1450,14 +1503,17 @@ class NNsightModelBackend:
         backward pass produces them in. The activations a readout reads are read inside the same trace, and with
         ``capture_activations`` the baseline trace also saves the activation at each captured site. With no
         interventions only the baseline trace runs, and the edited gradients are the baseline ones.
+
+        Execution-site addresses (``point:state.active & layers:15 & passes:3``) in ``interventions`` or ``capture``
+        take the path :meth:`_bwd_w_execution_sites` describes.
         """
         readout = as_readout(readout)
         from interpretune.analysis.venngram.sites import names_execution_site
 
-        if execution_keys := [key for key in interventions if isinstance(key, str) and names_execution_site(key)]:
-            raise ValueError(
-                f"execution-site addresses {execution_keys} bind one call of a module, which this backend honours on "
-                "the forward path (fwd_w_intervention) only; the backward tracer reads a module's gradient by hook name"
+        keys = [*interventions, *(capture or ())]
+        if any(isinstance(key, str) and names_execution_site(key) for key in keys):
+            return self._bwd_w_execution_sites(
+                model, batch, interventions, readout, capture, latent_model_handles, capture_activations
             )
         self._ensure_tuple_calibration(model)
         available = {
@@ -1502,6 +1558,121 @@ class NNsightModelBackend:
                 model, batch, readout, latent_model_handles, intervention_dict, captured_names, reads
             )
         return (pre_grads, post_grads, value, activations) if capture_activations else (pre_grads, post_grads, value)
+
+    def _bwd_w_execution_sites(
+        self,
+        model: Any,
+        batch: dict[str, Any],
+        interventions: Mapping[str, Any],
+        readout: Readout,
+        capture: Sequence[str] | None,
+        latent_model_handles: list[Any] | None,
+        capture_activations: bool,
+    ) -> GradientResult | GradientActivationResult:
+        """``bwd_w_intervention`` for execution-site addresses, each gradient read and edited at one call.
+
+        Each address must select one call, since its gradient is returned under that address; with ``capture`` unset
+        the gradients returned are those at the intervention addresses. The readout reads the logits only: a readout
+        site is a hook name, and this backend orders one kind of key at a time. Edits at one call apply in the
+        mapping's order, and gradients are requested in the reverse of the order the forward reaches the calls.
+        """
+        if readout.sites:
+            raise ValueError(
+                f"the readout reads the sites {list(readout.sites)} by hook name beside execution-site addresses; this "
+                "backend orders one kind of key at a time, so with execution sites a readout reads the logits only"
+            )
+        captured = list(dict.fromkeys(interventions if capture is None else capture))
+        sites = self._execution_sites(dict.fromkeys([*interventions, *captured]), latent_model_handles)
+        calls: dict[str, list[Any]] = {}
+        for address, site, _ in sites:
+            calls.setdefault(address, []).append(site)
+        if several := {address: len(found) for address, found in calls.items() if len(found) != 1}:
+            raise ValueError(
+                "on the gradient path each execution-site address names one call, since its gradient is returned "
+                f"under that address; these select several: {several}"
+            )
+        specs = {address: _execution_specs(address, value) for address, value in interventions.items()}
+        _, order = self._forward_call_order(model, batch, sites)
+        sites.sort(key=lambda entry: order[_call_key(entry[1])])
+        pre_grads, value, activations = self._traced_execution_backward(
+            model, batch, readout, {}, sites, captured, activations_at=captured if capture_activations else ()
+        )
+        if not specs:  # nothing to edit: a second trace would only repeat the first
+            post_grads = dict(pre_grads)
+        else:
+            post_grads, _, _ = self._traced_execution_backward(model, batch, readout, specs, sites, captured)
+        return (pre_grads, post_grads, value, activations) if capture_activations else (pre_grads, post_grads, value)
+
+    def _traced_execution_backward(
+        self,
+        model: Any,
+        batch: dict[str, Any],
+        readout: Readout,
+        specs: Mapping[str, Sequence[InterventionSpec]],
+        sites: Sequence[tuple[str, Any, tuple[Any, ...]]],
+        capture: Sequence[str],
+        activations_at: Sequence[str] = (),
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, dict[str, torch.Tensor]]:
+        """One traced forward and backward pass over execution sites (given in forward order), applying ``specs``
+        to the gradient at each address's call and returning the gradients at ``capture``, the readout's value, and
+        the activations at ``activations_at`` (the forward is never edited)."""
+        tokens = batch.get("input_ids", batch.get("input"))
+        last_pos = int(torch.as_tensor(tokens).shape[-1] - 1)
+        addresses: dict[tuple[str, int, str], list[str]] = {}
+        unique: dict[tuple[str, int, str], tuple[Any, tuple[Any, ...]]] = {}
+        for address, site, path in sites:
+            addresses.setdefault(_call_key(site), []).append(address)
+            unique.setdefault(_call_key(site), (site, path))
+        saved: dict[str, Any] = {}
+        saved_activations: dict[str, Any] = {}
+
+        # Torch tensor hooks rather than nnsight's `.grad`, which must be requested in the order autograd produces the
+        # gradients: on a looped model sites with long-range consumers (a pass's input, a message-bank slice) finish in
+        # an order the forward does not predict, and a request out of that order fails.
+        def on_grad(key: tuple[str, int, str], grad: torch.Tensor) -> torch.Tensor:
+            if edits := [spec for address in addresses[key] for spec in specs.get(address, ())]:
+                grad = grad.clone()  # autograd may hand the same tensor to the other branch of a residual add
+                for spec in edits:
+                    grad = apply_intervention(grad, spec, last_pos=last_pos)
+            for address in addresses[key]:
+                if address in capture:
+                    saved[address] = grad.detach().clone()
+            return grad
+
+        with torch.set_grad_enabled(True), model.trace() as tracer:
+            with _invoke_trace(tracer, batch):
+                proxies: dict[tuple[str, int, str], Any] = {}
+                for key, (site, path) in unique.items():
+                    envoy = _navigate_envoy(model, site.module)
+                    for _ in tracer.iter[site.call_index]:
+                        base, rest = (envoy.output, path) if site.hook == "output" else (envoy.input, path[1:])
+                        value = _read_at_path(base, rest)
+                        if any(hasattr(step, "axis") for step in rest):
+                            # a slice the model never computes with: carry a copy of it into the forward, so the
+                            # gradient flows through the part the address names
+                            value = track_gradient(value.clone())
+                            if site.hook == "output":
+                                envoy.output = _written_at_path(base, rest, value)
+                            else:
+                                envoy.input = _written_at_path(base, rest, value)
+                        else:
+                            value = track_gradient(value)
+                        value.register_hook(partial(on_grad, key))
+                        proxies[key] = value
+                for address in activations_at:
+                    key = next(key for key, named in addresses.items() if address in named)
+                    saved_activations[address] = _nnsight.save(proxies[key])
+                scalar = readout(model.output.logits, {})
+                saved_metric = _nnsight.save(scalar)
+                with scalar.backward():  # the tensor hooks read and edit each gradient as autograd delivers it
+                    pass
+        if missing := sorted(set(capture) - set(saved)):
+            raise ValueError(f"no gradient reached the execution sites {missing}: the readout does not depend on them")
+        return (
+            {address: torch.as_tensor(saved[address]).detach().clone() for address in capture},
+            torch.as_tensor(saved_metric).detach(),
+            {address: torch.as_tensor(saved_activations[address]).detach().clone() for address in activations_at},
+        )
 
     def _traced_backward(
         self,
