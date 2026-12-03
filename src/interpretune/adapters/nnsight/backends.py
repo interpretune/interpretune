@@ -259,6 +259,49 @@ def _write_envoy_activation(envoy: Any, resolved: ResolvedHook, value: Any) -> N
         envoy.input = value
 
 
+def _read_at_path(value: Any, path: tuple[Any, ...]) -> Any:
+    """The part of a call's input or output ``path`` names (venngram's ``ExecutionSite.path``): a tuple index, or
+    an axis selection."""
+    for step in path:
+        value = value.select(step.axis, step.index) if hasattr(step, "axis") else value[step]
+    return value
+
+
+def _written_at_path(value: Any, path: tuple[Any, ...], new: Any) -> Any:
+    """``value`` with the part ``path`` names replaced by ``new``, rebuilt rather than assigned into, since a
+    module's tuple output is immutable."""
+    if not path:
+        return new
+    step, rest = path[0], path[1:]
+    if hasattr(step, "axis"):
+        return torch.select_scatter(
+            value, _written_at_path(value.select(step.axis, step.index), rest, new), step.axis, step.index
+        )
+    if isinstance(value, (tuple, list)):
+        items = list(value)
+        items[step] = _written_at_path(items[step], rest, new)
+        return tuple(items) if isinstance(value, tuple) else items
+    raise ValueError(f"cannot write through path step {step!r} into a {type(value).__name__}")
+
+
+def _execution_specs(address: str, value: Any) -> tuple[InterventionSpec, ...]:
+    """The specs an execution-site address carries: an :class:`InterventionSpec` or a sequence of them.
+
+    A raw payload is canonicalized against its hook's activation shape, which this backend measures through hook names
+    only, so an execution site takes its specs built.
+    """
+    specs = (
+        (value,) if isinstance(value, InterventionSpec) else tuple(value) if isinstance(value, (list, tuple)) else ()
+    )
+    if not specs or not all(isinstance(spec, InterventionSpec) for spec in specs):
+        raise ValueError(
+            f"the execution-site address {address!r} takes an InterventionSpec or a sequence of them, got "
+            f"{type(value).__name__}: a raw payload is shaped against an activation this backend measures through hook "
+            "names only"
+        )
+    return specs
+
+
 def _infer_num_layers(model: Any) -> int:
     """Infer decoder layer count for enumerating cacheable TL hook names."""
     hf_model = NNsightModelBackend._get_hf_model(model)
@@ -551,8 +594,12 @@ class NNsightModelBackend:
     def intervention_support(self) -> InterventionSupport:
         """Every op and both hook scopes on every target, on values and gradients, for the same reason as TL: the
         traced value (and its ``.grad`` in the backward tracer) is the full tensor, and an attached latent model's
-        features are traced at its sub-hook."""
-        return InterventionSupport.every(of=frozenset(FLOWS))
+        features are traced at its sub-hook.
+
+        ``passes``: :meth:`fwd_w_intervention` binds an execution-site address to
+        its one call with ``tracer.iter``; the gradient path does not, and refuses one.
+        """
+        return InterventionSupport.every(of=frozenset(FLOWS), passes=True)
 
     @property
     def latent_model_support(self) -> LatentModelSupport:
@@ -1216,8 +1263,16 @@ class NNsightModelBackend:
         2. **Intervention** (via ``model.trace()``): for each entry in *interventions*,
            resolves the envoy (expanding ``*`` wildcards to matching hooks), reads the
            activation proxy, applies the spec, and writes back.
+
+        A key may instead be an execution-site address (``point:state.active & layers:15 & passes:3``), which binds its
+        specs to one call of a module that runs several times in a forward: see :meth:`_fwd_w_execution_sites`.
         """
         self._ensure_tuple_calibration(model)
+        if not isinstance(interventions, InterventionDict):
+            from interpretune.analysis.venngram.sites import names_execution_site
+
+            if any(isinstance(key, str) and names_execution_site(key) for key in interventions):
+                return self._fwd_w_execution_sites(model, batch, interventions, latent_model_handles)
         if isinstance(interventions, InterventionDict):
             expanded_matches = {hook_name: [hook_name] for hook_name in interventions.keys()}
             hook_names = list(interventions.keys())
@@ -1301,6 +1356,78 @@ class NNsightModelBackend:
 
         return pre_logits, saved_post_logits
 
+    def _fwd_w_execution_sites(
+        self,
+        model: Any,
+        batch: dict[str, Any],
+        interventions: Mapping[str, Any],
+        latent_model_handles: list[Any] | None,
+    ) -> tuple[Any, Any]:
+        """``fwd_w_intervention`` for execution-site addresses, each edit bound to one call of its module.
+
+        The component map's ``execution`` section resolves each address to calls (a module, the index of the call
+        among that module's own calls in one forward, the side of the call and the path to the activation there), and
+        each edit runs inside ``tracer.iter`` at its call, in the order the forward visits them. A loop layer's module
+        runs once per pass, so without the call index an edit would land on the first pass alone. Edits on the same
+        side of one call (from several addresses) apply in the mapping's order, each address's specs in sequence.
+        """
+        from interpretune.analysis.venngram.sites import names_execution_site, resolve_execution_sites
+
+        if hook_names := [key for key in interventions if not (isinstance(key, str) and names_execution_site(key))]:
+            raise ValueError(
+                f"the interventions mix execution-site addresses with hook names {hook_names}: edits must run in the "
+                "order the forward reaches them, which this backend orders for one kind of key at a time; pass each "
+                "kind in its own call"
+            )
+        if latent_model_handles:
+            raise ValueError(
+                "execution-site interventions take no latent models: a latent model attaches at a hook name, so "
+                "address its sub-hooks by hook name in a separate call"
+            )
+        cmap = self._resolver.component_map
+        if cmap is None:
+            raise ValueError(
+                f"{self._resolver.architecture} is mapped by a built-in hook table, which has no execution section to "
+                "place an execution-site address"
+            )
+        edits = []
+        for address, value in interventions.items():
+            specs = _execution_specs(address, value)
+            for site in resolve_execution_sites(address, cmap):
+                path = tuple(site.path)
+                if site.hook == "input" and (not path or path[0] != 0):
+                    raise ValueError(
+                        f"the execution site {address!r} reads {site.module}'s input at {path}; this backend writes a "
+                        "call's first positional argument, not another argument"
+                    )
+                edits.append((site.visit.step, site, path, specs))
+        # A visit's input and output sites share its step, and the forward reaches the input first: an output edit
+        # ordered before the input edit of its own call leaves nnsight nothing to read. The sort is stable, so edits on
+        # one side of one call keep the mapping's order.
+        edits.sort(key=lambda edit: (edit[0], edit[1].hook != "input"))
+
+        pre_logits, _ = self.fwd_w_cache(model=model, batch=batch, names_filter=[])
+        last_pos = int(pre_logits.shape[1] - 1)
+        saved_post_logits: Any = None
+        with model.trace() as tracer:
+            with _invoke_trace(tracer, batch):
+                for _step, site, path, specs in edits:
+                    envoy = _navigate_envoy(model, site.module)
+                    for _ in tracer.iter[site.call_index]:
+                        if site.hook == "output":
+                            base, rest = envoy.output, path
+                        else:
+                            base, rest = envoy.input, path[1:]
+                        act_proxy = _read_at_path(base, rest)
+                        for spec in specs:
+                            act_proxy = apply_intervention(act_proxy, spec, last_pos=last_pos)
+                        if site.hook == "output":
+                            envoy.output = _written_at_path(base, rest, act_proxy)
+                        else:
+                            envoy.input = _written_at_path(base, rest, act_proxy)
+                saved_post_logits = _nnsight.save(model.output.logits)
+        return pre_logits, saved_post_logits
+
     # ------------------------------------------------------------------
     # Protocol: bwd_w_intervention
     # ------------------------------------------------------------------
@@ -1325,6 +1452,13 @@ class NNsightModelBackend:
         interventions only the baseline trace runs, and the edited gradients are the baseline ones.
         """
         readout = as_readout(readout)
+        from interpretune.analysis.venngram.sites import names_execution_site
+
+        if execution_keys := [key for key in interventions if isinstance(key, str) and names_execution_site(key)]:
+            raise ValueError(
+                f"execution-site addresses {execution_keys} bind one call of a module, which this backend honours on "
+                "the forward path (fwd_w_intervention) only; the backward tracer reads a module's gradient by hook name"
+            )
         self._ensure_tuple_calibration(model)
         available = {
             name: name

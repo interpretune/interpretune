@@ -193,6 +193,18 @@ def _normalize_hooks(
     return resolved
 
 
+def _refuse_execution_sites(interventions: Any) -> None:
+    """Refuse an execution-site address (one call of a module that runs several times in a forward): a
+    TransformerLens hook fires on every call of its hook point, so this backend does not declare ``passes``."""
+    from interpretune.analysis.venngram.sites import names_execution_site
+
+    if keys := [key for key in interventions if isinstance(key, str) and names_execution_site(key)]:
+        raise ValueError(
+            f"execution-site addresses {keys} bind one call of a module that runs several times in a forward; a "
+            "TransformerLens hook fires on every call, so this backend does not declare `passes` (nnsight's does)"
+        )
+
+
 def _build_available_hook_map(model: Any, latent_model_handles: list[Any] | None = None) -> dict[str, str]:
     candidate_map: dict[str, str] = {str(name): str(name) for name in model.hook_dict}
     alias_to_canonical = _iter_hook_aliases(model)
@@ -591,6 +603,7 @@ class TLModelBackend:
         2. **Intervention**: ``run_with_hooks`` with forward hooks built from *interventions*.
         """
         refuse_prefix_cache(batch, "TransformerLens bridge")
+        _refuse_execution_sites(interventions)
         if isinstance(interventions, InterventionDict):
             expanded_matches = {hook_name: [hook_name] for hook_name in interventions.keys()}
             hook_names = list(interventions.keys())
@@ -667,6 +680,7 @@ class TLModelBackend:
         ones.
         """
         refuse_prefix_cache(batch, "TransformerLens bridge")
+        _refuse_execution_sites(interventions)
         readout = as_readout(readout)
         available = _build_available_hook_map(model, latent_model_handles=latent_model_handles)
         if isinstance(interventions, InterventionDict):
