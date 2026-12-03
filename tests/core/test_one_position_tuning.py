@@ -330,6 +330,33 @@ class TestDenseModel:
         assert dl < TOL and dg < TOL, f"[{form}]: logits {dl:.2e}, gradient {dg:.2e}"
 
 
+class TestPrefixHead:
+    """The prefix pass keeps only its cache, so it asks the head for one column rather than every prefix
+    position."""
+
+    @pytest.mark.parametrize("arch", ["looped", "dense"])
+    @pytest.mark.parametrize("form", ["padded prefill", "collated"])
+    def test_the_prefix_forward_runs_the_head_on_one_column(self, request, arch, form):
+        model = request.getfixturevalue("tiny_inkling") if arch == "looped" else _llama()
+        ids, mask, _ = _rows(seed=21)
+        columns: list[int] = []
+        handle = model.get_output_embeddings().register_forward_pre_hook(
+            lambda _m, args: columns.append(args[0].shape[1])
+        )
+        try:
+            with torch.no_grad():
+                model(input_ids=ids[:, :5])  # control: a forward without a count runs the head on every column
+            control = columns.pop()
+            if form == "padded prefill":
+                one_position_batch(model, ids, POSITIONS, mask)
+            else:
+                _collated(model, ids, mask)
+        finally:
+            handle.remove()
+        assert control == 5
+        assert columns and all(n == 1 for n in columns), f"[{arch}, {form}] head columns per prefix forward: {columns}"
+
+
 class TestRefusals:
     @pytest.fixture(scope="class")
     def model(self):
