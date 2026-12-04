@@ -17,6 +17,8 @@ from interpretune.tuning.sites import book_sets
 from interpretune.utils import MisconfigurationException
 from tests.core.test_tuning_sites import BOOK, D, Core, TinySAE
 from venngram import AddressBook, PinMismatchError
+from venngram.book import SCHEMA_VERSION
+from venngram.errors import OlderSchemaError
 
 REVISION = "0" * 40
 SAE = {"sae_lens": "gpt2-small-res-jb", "id": "blocks.0.hook_resid_pre"}
@@ -83,7 +85,8 @@ class TestWriting:
             "base_model": {"id": "gpt2", "revision": REVISION},
             "latent_models": {"sae": {"release": SAE}},
         }
-        assert document["schema_version"] == 8 and BOOK["schema_version"] == 1  # the source document is not edited
+        assert document["schema_version"] == BOOK["schema_version"] == SCHEMA_VERSION
+        assert "requires" not in BOOK  # the source document is not edited
         assert AddressBook.from_mapping(yaml.safe_load(yaml.safe_dump(document))).pins() == document["requires"]
 
     def test_the_latent_models_a_book_names_can_be_chosen(self):
@@ -96,10 +99,16 @@ class TestWriting:
         pins = book_pins(_root(), ["bsf"], catalog=_catalog("3"), releases={"bsf": BSF})
         assert pins["latent_models"] == {"bsf": {"release": BSF, "frames": {"weekday": "3"}}}
 
-    def test_other_requirements_and_newer_schemas_are_kept(self):
-        document = {**BOOK, "schema_version": 11, "requires": {"naming_scheme": "physical"}}
+    def test_other_requirements_are_kept(self):
+        document = {**BOOK, "requires": {"naming_scheme": "physical"}}
         pinned = pinned_book(document, _root())
-        assert pinned["schema_version"] == 11 and pinned["requires"]["naming_scheme"] == "physical"
+        assert pinned["schema_version"] == SCHEMA_VERSION and pinned["requires"]["naming_scheme"] == "physical"
+
+    def test_a_book_without_a_schema_is_stamped_current_and_an_older_one_is_refused(self):
+        unstamped = {k: v for k, v in BOOK.items() if k != "schema_version"}
+        assert pinned_book(unstamped, _root())["schema_version"] == SCHEMA_VERSION
+        with pytest.raises(OlderSchemaError, match="venngram.migrate"):
+            pinned_book({**BOOK, "schema_version": SCHEMA_VERSION - 1}, _root())
 
     @pytest.mark.parametrize(
         ("kwargs", "names", "match"),
@@ -125,7 +134,7 @@ class TestWriting:
         root, add = _root(), {"blocks.1.hook_resid_post": {"intervention_tensor": torch.ones(()), "op": "add"}}
         kwargs = {"name": "exported", "revision": REVISION, "pins": book_pins(root)}
         document = export_book(add, model_id="gpt2", **kwargs)
-        assert document["schema_version"] == 8 and document["requires"] == book_pins(root)
+        assert document["schema_version"] == SCHEMA_VERSION and document["requires"] == book_pins(root)
         assert load_treatment(document, module=root).treatment.name == "exported"
         with pytest.raises(Exception, match="base_model|base model"):
             export_book(add, model_id="another", **kwargs)
@@ -172,7 +181,7 @@ class TestChecking:
 
     def test_an_imported_books_pins_bind(self, tmp_path):
         (tmp_path / "pinned.yaml").write_text(yaml.safe_dump(pinned_book(BOOK, _root())), encoding="utf-8")
-        outer = {"schema_version": 1, "name": "outer", "imports": {"p": "pinned.yaml"}, "sets": {"s": "@p.resid1"}}
+        outer = {"schema_version": 13, "name": "outer", "imports": {"p": "pinned.yaml"}, "sets": {"s": "@p.resid1"}}
         (tmp_path / "outer.yaml").write_text(yaml.safe_dump(outer), encoding="utf-8")
         assert book_sets(tmp_path / "outer.yaml", _root())
         with pytest.raises(PinMismatchError):
@@ -263,7 +272,7 @@ class TestSchedules:
 
     @property
     def _book(self):
-        return {"schema_version": 8, "name": "tiny", "requires": self.PINS, "sets": {"bias": "leaf:bias"}}
+        return {"schema_version": 13, "name": "tiny", "requires": self.PINS, "sets": {"bias": "leaf:bias"}}
 
     def test_a_book_pinned_to_the_loaded_models_runs(self, tmp_path):
         self._train(self._module(), tmp_path, self._book)
@@ -282,7 +291,7 @@ class TestSchedules:
         from finetuning_scheduler.core.schedule import FTSConfigurationError
 
         (tmp_path / "pinned.yaml").write_text(yaml.safe_dump(self._book), encoding="utf-8")
-        outer = {"schema_version": 1, "name": "outer", "imports": {"p": "pinned.yaml"}, "sets": {"s": "@p.bias"}}
+        outer = {"schema_version": 13, "name": "outer", "imports": {"p": "pinned.yaml"}, "sets": {"s": "@p.bias"}}
         self._train(self._module(), tmp_path, outer, "@s")
         assert self.trained == ["bias"]
         with pytest.raises(FTSConfigurationError, match="do not apply through this view"):

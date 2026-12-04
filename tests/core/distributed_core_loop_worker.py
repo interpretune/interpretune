@@ -81,7 +81,7 @@ class TrainableRecorder:
 
 # the test `Transformer`'s component map, so its tunable view has layers and components to address
 COMPONENT_MAP = {
-    "schema_version": 4,
+    "schema_version": 7,
     "architecture": "Transformer",
     "components": {
         "embed": {"module": "tok_embeddings", "kind": "embed"},

@@ -113,7 +113,7 @@ class TestTheMapIsBoundToTheModelAtAttach:
 
         wrong = from_document(
             {
-                "schema_version": 1,
+                "schema_version": 7,
                 "architecture": "GPT2LMHeadModel",
                 "components": {
                     "blocks.{i}": {"module": "transformer.h.{i}", "kind": "block"},

@@ -30,7 +30,7 @@ def _doc(readout=None, *, stages=None, operands=None, sets=None, schema=4):
         "name": "declared-readout",
         "model": {"id": "m", "revision": "r"},
         "book": {
-            "schema_version": 3,
+            "schema_version": 13,
             "name": "readout-sets",
             "portability": "checkpoint",
             "applies_to": {"models": [{"id": "m", "revision": "r"}]},

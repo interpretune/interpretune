@@ -40,7 +40,7 @@ ROWS = {
 
 
 def _doc(**overrides) -> dict:
-    doc = {"schema_version": 3, "architecture": "ToyForCausalLM", "components": {k: dict(v) for k, v in ROWS.items()}}
+    doc = {"schema_version": 7, "architecture": "ToyForCausalLM", "components": {k: dict(v) for k, v in ROWS.items()}}
     doc.update(overrides)
     return doc
 

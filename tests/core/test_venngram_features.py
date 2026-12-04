@@ -55,7 +55,7 @@ def _treatment(ops, *, site=SITE, tokens="last", sets=None):
                 "name": "feature-treatment",
                 "model": {"id": "m", "revision": "r1"},
                 "book": {
-                    "schema_version": 1,
+                    "schema_version": 13,
                     "name": "features",
                     "portability": "checkpoint",
                     "applies_to": {"models": [{"id": "m", "revision": "r1"}]},
@@ -573,7 +573,7 @@ def _graph_treatment(tmp_path, ops, nodes=NODES, value_shape=None, tc_kind="tran
     path = tmp_path / "reasoning.yaml"
     path.write_text(yaml.safe_dump(graph), encoding="utf-8")
     book = {
-        "schema_version": 5,
+        "schema_version": 13,
         "name": "transfer",
         "sets": {"universe": universe or {"features": "tc", "layers": [1], "units": [7, 8, 9]}},
         "graphs": {"reasoning": {"file": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}},

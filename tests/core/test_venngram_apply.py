@@ -17,7 +17,7 @@ TREATMENT = {
     "name": "dose-the-units",
     "model": {"id": "m", "revision": "r1"},
     "book": {
-        "schema_version": 1,
+        "schema_version": 13,
         "name": "units",
         "portability": "checkpoint",
         "applies_to": {"models": [{"id": "m", "revision": "r1"}]},
@@ -219,7 +219,7 @@ GRADIENT_TREATMENT = {
     **TREATMENT,
     "book": {
         **TREATMENT["book"],
-        "schema_version": 2,
+        "schema_version": 13,
         "sets": {"grads": {"point": "mlp.out.hook_in", "layers": [2], "units": [7], "of": "grad"}},
     },
     "stages": [
@@ -281,7 +281,7 @@ def _composed_treatment(target, value):
     }
     doc = {
         **TREATMENT,
-        "book": {**TREATMENT["book"], "schema_version": 2, "sets": sets},
+        "book": {**TREATMENT["book"], "sets": sets},
         "stages": [{**TREATMENT["stages"][0], "ops": [{"op": "add", "target": {"set": target}, "value": value}]}],
     }
     return _treatment(doc)
@@ -399,7 +399,7 @@ def test_a_composed_gradient_target_is_refused_like_a_single_one():
     sets = {"a": {**point, "units": {12: [1, 2, 3]}}, "b": {**point, "units": {12: [3, 4]}}, "both": "@a & @b"}
     doc = {
         **TREATMENT,
-        "book": {**TREATMENT["book"], "schema_version": 2, "sets": sets},
+        "book": {**TREATMENT["book"], "sets": sets},
         "stages": [
             {**TREATMENT["stages"][0], "ops": [{"op": "add", "target": {"set": "both"}, "value": {"dose": 0.5}}]}
         ],

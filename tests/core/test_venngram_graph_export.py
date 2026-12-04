@@ -130,7 +130,7 @@ class TestRoundTrip:
 
         path = _export(tokenizer=TOKENIZER).write(tmp_path / "reasoning.yaml")
         book = {
-            "schema_version": 5,
+            "schema_version": 13,
             "name": "transfer",
             "sets": {},
             "graphs": {"reasoning": {"file": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}},
