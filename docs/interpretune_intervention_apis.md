@@ -703,7 +703,7 @@ readout:                                              # a logit difference plus 
 from interpretune.analysis.venngram import treatment_interventions, treatment_readout
 
 payload = treatment_interventions(treatment, site_widths=widths, flow="grad")
-readout = treatment_readout(treatment, n_layers=model.cfg.n_layers)  # None: the treatment predates readouts; the default applies
+readout = treatment_readout(treatment, n_layers=model.cfg.n_layers)
 cfg = AnalysisCfg(target_op=it.model_bwd_intervention, run_inputs={"interventions": payload, "readout": readout})
 ```
 

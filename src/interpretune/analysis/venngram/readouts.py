@@ -41,8 +41,8 @@ executor on venngram's conformance vectors (``venngram.readouts.check_readouts``
 
 **One scalar per backward pass.** Every stage acting on gradients must take them of the same readout. Stages declaring
 different ones are refused rather than applied under one of them, since a single backward pass differentiates a single
-scalar. A treatment written before readouts existed (treatment schema 3 or earlier) may declare none; the consumer's
-default then applies, and :func:`treatment_readout` returns ``None``.
+scalar. Venngram requires a readout wherever a stage acts on gradients, so every treatment it reads declares one; a
+``Treatment`` built in code without one leaves the consumer's default, and :func:`treatment_readout` returns ``None``.
 
 .. warning:: This is an experimental API and may change in a future release.
 """
@@ -331,8 +331,8 @@ def treatment_readout(treatment: Any, *, n_layers: int, bases: frozenset[str] | 
             to the addressed units in their order, so it must be written in those coordinates.
 
     Returns:
-        The readout, or ``None`` when no gradient stage declares one (a treatment written before readouts existed), so
-        the consumer's default readout applies.
+        The readout, or ``None`` when no gradient stage declares one (a ``Treatment`` built in code: venngram refuses
+        such a treatment when it reads one), so the consumer's default readout applies.
 
     Raises:
         MisconfigurationException: If no stage acts on a gradient, the gradient stages declare different readouts, or a
