@@ -185,7 +185,7 @@ def test_release_pipeline_demands_each_vendor_and_checks_both():
         (steps,) = leg["steps"]
         # the gate's steps, run full, under the release class
         assert steps["template"] == gate[0]["template"] == "templates/it-gpu-steps.yml"
-        assert steps["parameters"] == {"mode": "full", "extended": False, "jobClass": "ci-release"}
+        assert steps["parameters"] == {"mode": "full", "extended": True, "jobClass": "ci-release"}
     (check,) = [j for j in release["jobs"] if j.get("job") == "release_eligibility"]
     assert check["dependsOn"] == ["release_nvidia", "release_amd"]
     script = next(s["bash"] for s in check["steps"] if "bash" in s)
@@ -193,6 +193,20 @@ def test_release_pipeline_demands_each_vendor_and_checks_both():
     assert "requirements/ci/gpu_epsilon.txt" in script and 'fetch -q --depth 1 "$url" "$commit"' in script
     run = 'PYTHONPATH="$src/src" python3 -m gpu_epsilon.release_eligibility --config tests/gpu_ci/release.json'
     assert run in script
+
+
+def test_release_extended_tier_reports_profiles_and_skips_optional_tests():
+    steps = _steps(_template_use(_load("gpu-tests.yml")))
+    by_name = {step["displayName"]: step for step in steps}
+    profiling = by_name["Testing: extended profiling"]
+    assert "eq(variables['IT_GPU_EXTENDED'], '1')" in profiling["condition"]
+    assert "eq(variables['IT_GPU_MULTI_HELD'], '1')" in profiling["condition"]
+    assert profiling["env"]["IT_JOB_CLASS"] == "${{ parameters.jobClass }}"
+    (report_only,) = (
+        value for key, value in profiling["env"].items() if "eq(parameters.jobClass, 'ci-release')" in key
+    )
+    assert report_only["IT_PROFILING_DELTA_REPORT_ONLY"] == "1"
+    assert "ne('${{ parameters.jobClass }}', 'ci-release')" in by_name["Testing: extended optional"]["condition"]
 
 
 def test_the_gpu_epsilon_pin_is_one_commit_url():
