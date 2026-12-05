@@ -292,13 +292,16 @@ class PropertyDispatcher:
         ]
 
     def _maybe_dispatch(self, non_dispatch_val: Any | None = None) -> Any | None:
-        """_summary_
+        """The composed framework's implementation of the calling property, or ``non_dispatch_val``.
+
+        The property is named by the caller's frame, so this is called from within that property's getter. It
+        dispatches only where the class composes the framework the property is registered for.
 
         Args:
             non_dispatch_val (Any | None, optional): The value to return if we are not dispatching. Defaults to None.
 
         Returns:
-            Any | None: _description_
+            Any | None: The framework property's value on this module, or ``non_dispatch_val``.
         """
         current_frame = inspect.currentframe()
         if current_frame is None or current_frame.f_back is None:
@@ -308,9 +311,11 @@ class PropertyDispatcher:
             return non_dispatch_val
         overridden_method = f_back.f_code.co_name
         if overridden_method in self._enabled_overrides:
-            return (
-                type(self)._it_cls_metadata.property_composition[overridden_method]["dispatch"].__get__(self._it_state)
-            )
+            # Bound to the module, not to interpretune's state: the framework records its own placement on the module
+            # (Lightning sets `_device` to the strategy's root device before `setup()` and on every move), and reading
+            # that record from the state instead returns the device interpretune last wrote, which a Lightning fit on a
+            # GPU leaves on the CPU.
+            return type(self)._it_cls_metadata.property_composition[overridden_method]["dispatch"].__get__(self)
         else:
             return non_dispatch_val
 
