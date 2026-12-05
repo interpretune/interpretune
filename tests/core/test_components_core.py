@@ -20,6 +20,46 @@ from interpretune.protocol import LRSchedulerConfig, LRScheduler
 from tests.warns import unmatched_warns
 
 
+class TestLightningDevice:
+    """Under Lightning, a module's ``device`` is where Lightning placed it.
+
+    Not the device interpretune last recorded. Each test records an interpretune device first, as a materialized load or
+    the core runner does: without one the property reads the parameters' device, which a move changes anyway, so the
+    check could not fail.
+    """
+
+    MOVED = torch.device("meta")  # a move with no accelerator
+
+    def test_device_follows_a_lightning_move(self, get_it_session__l_gpt2__setup):
+        module = get_it_session__l_gpt2__setup.it_session.module
+        module.device = torch.device("cpu")
+        module.to(self.MOVED)  # Lightning's move, as a strategy makes it
+        assert module.device == self.MOVED
+
+    def test_device_is_the_strategy_root_device_in_setup(self, get_it_session__l_gpt2__setup):
+        from lightning.fabric.utilities.device_dtype_mixin import _DeviceDtypeModuleMixin
+
+        module = get_it_session__l_gpt2__setup.it_session.module
+        module.device = torch.device("cpu")
+        # What Lightning's `_call_setup_hook` does before `setup()`, before the strategy moves any parameter: the setup
+        # hook is where a module resolves device-bound state, such as a classification mapping's token ids.
+        for m in module.modules():
+            if isinstance(m, _DeviceDtypeModuleMixin):
+                m._device = self.MOVED
+        assert module.device == self.MOVED
+        assert next(module.parameters()).device == torch.device("cpu")
+
+    def test_classification_ids_follow_a_lightning_move(self, get_it_session__l_gpt2__setup):
+        from interpretune.base.components.mixins import ClassificationMixin
+
+        module = get_it_session__l_gpt2__setup.it_session.module
+        module.device = torch.device("cpu")
+        module.it_cfg.classification_mapping_indices = torch.tensor([3, 8])
+        module.to(self.MOVED)
+        ids, labels = ClassificationMixin.labels_to_ids(module, torch.tensor([1, 0], device=self.MOVED))
+        assert ids.device == self.MOVED and labels.device == self.MOVED
+
+
 class TestClassCoreModule:
     def test_lr_scheduler_confs(self, get_it_module__core_cust__setup):
         core_cust_it_m = get_it_module__core_cust__setup
