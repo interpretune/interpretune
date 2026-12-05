@@ -1,4 +1,0 @@
-CHUNK 0 rc=0 [33m[32m25 passed[0m, [33m[1m2 warnings[0m[33m in 0.37s[0m[0m
-CHUNK 1 rc=0 [33m[32m22 passed[0m, [33m[1m2 warnings[0m[33m in 2.10s[0m[0m
-CHUNK 2 rc=0 [33m[32m39 passed[0m, [33m[1m3 warnings[0m[33m in 6.93s[0m[0m
-CHUNK 3 rc=0 [33m[32m19 passed[0m, [33m[1m2 warnings[0m[33m in 0.56s[0m[0m
