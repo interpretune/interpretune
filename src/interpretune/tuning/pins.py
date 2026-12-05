@@ -155,18 +155,20 @@ def pinned_book(
     releases: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     """``document``, a book's, with the pins of the models ``module`` has loaded (:func:`book_pins`) in its
-    ``requires``, at the schema version that carries them, parsed by venngram before it is returned.
+    ``requires``, parsed by venngram before it is returned. A document without a ``schema_version`` is stamped with
+    venngram's current book schema, the only one it reads; one at an older schema is refused by venngram with the
+    ``venngram.migrate`` command that brings it current.
 
     Raises:
         MisconfigurationException: As :func:`book_pins`, or ``document`` already pins its models.
     """
-    from venngram.book import PIN_KEYS, PINS_SCHEMA, AddressBook
+    from venngram.book import PIN_KEYS, SCHEMA_VERSION, AddressBook
 
     requires = dict(document.get("requires") or {})
     if already := [key for key in PIN_KEYS if key in requires]:
         raise MisconfigurationException(f"the book already pins its models (`requires`: {already})")
     requires.update(book_pins(module, latent_models, catalog=catalog, releases=releases))
-    version = max(PINS_SCHEMA, document.get("schema_version", PINS_SCHEMA))
+    version = document.get("schema_version", SCHEMA_VERSION)
     pinned = {**document, "schema_version": version, "requires": requires}
     AddressBook.from_mapping(pinned, source="pinned book")
     return pinned

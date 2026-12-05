@@ -2,7 +2,7 @@
 
 Venngram reads a treatment only from the address book it treats (the book's ``treatments`` section): the standalone
 ``kind: recipe`` document is retired. A test usually states one treatment and the sets it targets, so
-:func:`treatment_book` takes those two parts and returns the book, stamped with the lowest schema that holds it.
+:func:`treatment_book` takes those two parts and returns the book, stamped with venngram's current book schema.
 
 .. warning:: This is an experimental API and may change in a future release.
 """
@@ -25,12 +25,12 @@ def treatment_book(spec: Mapping[str, Any]) -> dict[str, Any]:
             ``schema_version`` key is ignored.
 
     Returns:
-        A book mapping ``venngram.book.AddressBook.from_mapping`` reads, its ``schema_version`` the lowest that holds
-        it (``AddressBook.needed_schema``).
+        A book mapping ``venngram.book.AddressBook.from_mapping`` reads, its ``schema_version`` venngram's current book
+        schema (``venngram.book.SCHEMA_VERSION``), the only one venngram reads.
     """
-    from venngram.book import AddressBook
+    from venngram.book import SCHEMA_VERSION
 
     body = {k: v for k, v in spec.items() if k not in _SPEC_KEYS}
     book = {k: v for k, v in spec["book"].items() if k != "schema_version"}
     book["treatments"] = {**book.get("treatments", {}), spec["name"]: body}
-    return {"schema_version": AddressBook.needed_schema(book), **book}
+    return {"schema_version": SCHEMA_VERSION, **book}

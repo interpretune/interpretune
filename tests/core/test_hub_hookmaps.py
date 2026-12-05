@@ -29,7 +29,7 @@ def _manifest(**overrides):
     return base
 
 
-def _component(tmp_path, architecture="ToyForCausalLM", rows=None, properties=None, name="toy.yaml", schema_version=2):
+def _component(tmp_path, architecture="ToyForCausalLM", rows=None, properties=None, name="toy.yaml", schema_version=7):
     """An in-tree-shaped hookmaps component directory with one document."""
     root = tmp_path / "component"
     (root / "maps").mkdir(parents=True)
@@ -89,13 +89,13 @@ class TestPublishStructuralCheck:
 
         root = _component(tmp_path)
         (root / "maps" / "toy.yaml").write_text(
-            yaml.safe_dump({"schema_version": 1, "architecture": "X"}), encoding="utf-8"
+            yaml.safe_dump({"schema_version": 7, "architecture": "X"}), encoding="utf-8"
         )  # no components
         with pytest.raises(ValueError, match="missing the 'components' key"):
             build_component_tree(root, tmp_path / "out")
         (root / "maps" / "toy.yaml").write_text(
             yaml.safe_dump(
-                {"schema_version": 1, "architecture": "X", "components": {"embed": {"module": "m", "kind": "sorcery"}}}
+                {"schema_version": 7, "architecture": "X", "components": {"embed": {"module": "m", "kind": "sorcery"}}}
             ),
             encoding="utf-8",
         )
@@ -204,9 +204,7 @@ class TestCollisionRule:
         rows, properties, _ = self._served_gpt2_document()
         rows.update(change)
         cache = tmp_path / "cache"
-        local_publish(
-            _component(tmp_path, "GPT2LMHeadModel", rows, properties, schema_version=3), "org/maps", cache_dir=cache
-        )
+        local_publish(_component(tmp_path, "GPT2LMHeadModel", rows, properties), "org/maps", cache_dir=cache)
         with pytest.raises(HookMapComponentError, match="disagrees with the one already served"):
             it.hub.load_hookmaps("org/maps", cache_dir=cache)
 

@@ -11,7 +11,7 @@ from interpretune.analysis.venngram import check_treatment, require_supported, s
 from interpretune.utils import MisconfigurationException
 
 BOOK = {
-    "schema_version": 1,
+    "schema_version": 13,
     "name": "units",
     "portability": "checkpoint",
     "applies_to": {"models": [{"id": "m", "revision": "r1"}]},

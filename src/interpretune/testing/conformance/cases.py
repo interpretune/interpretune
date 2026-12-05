@@ -938,7 +938,6 @@ class ModelBackendConformance:
                 "name": "conformance-weight-form",
                 "model": model,
                 "book": {
-                    "schema_version": 1,
                     "name": "conformance-units",
                     "portability": "checkpoint",
                     "applies_to": {"models": [model]},
@@ -1081,7 +1080,6 @@ class ModelBackendConformance:
                 "name": "conformance-output-rejection",
                 "model": model,
                 "book": {
-                    "schema_version": 1,
                     "name": "conformance-sites",
                     "portability": "checkpoint",
                     "applies_to": {"models": [model]},

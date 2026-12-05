@@ -19,6 +19,7 @@ from interpretune.analysis.venngram import (
 )
 from interpretune.analysis.venngram.readouts import READOUT_EXECUTORS
 from interpretune.utils import MisconfigurationException
+from venngram.errors import AddressError
 
 A, B, READ, WIDTH, VOCAB = 7, 11, "blocks.5.hook_in", 6, 20
 DIRECTION = [0.5, -1.0, 0.0, 2.0, 0.25, 1.0]
@@ -30,7 +31,7 @@ def _doc(readout=None, *, stages=None, operands=None, sets=None, schema=4):
         "name": "declared-readout",
         "model": {"id": "m", "revision": "r"},
         "book": {
-            "schema_version": 3,
+            "schema_version": 13,
             "name": "readout-sets",
             "portability": "checkpoint",
             "applies_to": {"models": [{"id": "m", "revision": "r"}]},
@@ -190,10 +191,11 @@ class TestDeclaredReadout:
         logits, acts = _inputs()
         torch.testing.assert_close(readout(logits, acts), logits[:, -1, B].sum())
 
-    def test_a_treatment_written_before_readouts_leaves_the_default(self):
-        doc = _doc(schema=2, operands={})
+    def test_a_gradient_stage_without_a_readout_is_refused_when_the_treatment_is_read(self):
+        doc = _doc(operands={})
         del doc["operands"]
-        assert treatment_readout(load_treatment(treatment_book(doc)).treatment, n_layers=8) is None
+        with pytest.raises(AddressError, match="states the `readout` they are gradients of"):
+            load_treatment(treatment_book(doc))
 
 
 class TestRefusals:

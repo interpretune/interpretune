@@ -63,7 +63,7 @@ ROWS = {
     "blocks.{i}.attn": {"module": "layers.{i}.attn", "kind": "attn"},
     **{f"blocks.{{i}}.attn.{c}": {"module": f"layers.{{i}}.attn.{c}", "kind": "linear"} for c in "qkvo"},
 }
-DRAFT = {"schema_version": 3, "architecture": "TinyAttention", "components": ROWS}
+DRAFT = {"schema_version": 7, "architecture": "TinyAttention", "components": ROWS}
 W_O, W_V, V_BIAS = "layers.1.attn.o.weight", "layers.1.attn.v.weight", "layers.1.attn.v.bias"
 SITE = "point:attn.hook_z & layers:1"
 

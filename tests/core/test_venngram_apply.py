@@ -17,7 +17,7 @@ TREATMENT = {
     "name": "dose-the-units",
     "model": {"id": "m", "revision": "r1"},
     "book": {
-        "schema_version": 1,
+        "schema_version": 13,
         "name": "units",
         "portability": "checkpoint",
         "applies_to": {"models": [{"id": "m", "revision": "r1"}]},
@@ -215,13 +215,19 @@ def test_untranslatable_activation_ops_refuse_by_name(ops, operands, site, width
         treatment_interventions(_activation_treatment(ops, operands, site=site), site_widths=widths)
 
 
+#: The logit a gradient treatment's stages take their gradients of: venngram requires a stage acting on ``of: grad``
+#: targets to state that readout.
+ANSWER = {"answer": {"point": "unembed.hook_out", "units": [7]}}
+ANSWER_READOUT = {"terms": [{"reduce": "sum", "set": "answer", "tokens": "last"}]}
+
 GRADIENT_TREATMENT = {
     **TREATMENT,
     "book": {
         **TREATMENT["book"],
-        "schema_version": 2,
-        "sets": {"grads": {"point": "mlp.out.hook_in", "layers": [2], "units": [7], "of": "grad"}},
+        "schema_version": 13,
+        "sets": {"grads": {"point": "mlp.out.hook_in", "layers": [2], "units": [7], "of": "grad"}, **ANSWER},
     },
+    "readout": ANSWER_READOUT,
     "stages": [
         {
             "site": "mlp.out.hook_in",
@@ -281,7 +287,7 @@ def _composed_treatment(target, value):
     }
     doc = {
         **TREATMENT,
-        "book": {**TREATMENT["book"], "schema_version": 2, "sets": sets},
+        "book": {**TREATMENT["book"], "sets": sets},
         "stages": [{**TREATMENT["stages"][0], "ops": [{"op": "add", "target": {"set": target}, "value": value}]}],
     }
     return _treatment(doc)
@@ -396,10 +402,16 @@ def test_a_feature_target_reads_the_books_table_as_a_unit_target_does():
 def test_a_composed_gradient_target_is_refused_like_a_single_one():
     """A composition of ``of: grad`` unit sets addresses the gradient as each of its terms does (#938, #999)."""
     point = {"point": "mlp.out.hook_in", "layers": [12], "of": "grad"}
-    sets = {"a": {**point, "units": {12: [1, 2, 3]}}, "b": {**point, "units": {12: [3, 4]}}, "both": "@a & @b"}
+    sets = {
+        "a": {**point, "units": {12: [1, 2, 3]}},
+        "b": {**point, "units": {12: [3, 4]}},
+        "both": "@a & @b",
+        **ANSWER,
+    }
     doc = {
         **TREATMENT,
-        "book": {**TREATMENT["book"], "schema_version": 2, "sets": sets},
+        "book": {**TREATMENT["book"], "sets": sets},
+        "readout": ANSWER_READOUT,
         "stages": [
             {**TREATMENT["stages"][0], "ops": [{"op": "add", "target": {"set": "both"}, "value": {"dose": 0.5}}]}
         ],

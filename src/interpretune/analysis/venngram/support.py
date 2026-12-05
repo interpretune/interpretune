@@ -266,11 +266,11 @@ def support_mapping(support: Any) -> dict[str, Any]:
     """A derived ``venngram.ops.Support`` as its publishable ``support_record`` document.
 
     The document is what a treatment is checked against without this consumer installed (venngram's conformance command
-    takes it directly). It is venngram's own schema 2 form, with the one contract interpretune offers as its
-    ``steering`` section: the same fields as the in-process record, sorted, with an unbounded site set omitted rather
-    than spelled as an empty list. A section it omits (``tuning`` is finetuning-scheduler's to declare) is a contract
-    interpretune does not offer. A callable site predicate cannot be published and is refused by name rather than
-    dropped.
+    takes it directly). It is venngram's own form at its current support record schema, with the one contract
+    interpretune offers as its ``treatments`` section: the same fields as the in-process record, sorted, with an
+    unbounded site set omitted rather than spelled as an empty list. A section it omits (``tuning`` is
+    finetuning-scheduler's to declare) is a contract interpretune does not offer. A callable site predicate cannot be
+    published and is refused by name rather than dropped.
     """
     if callable(support.sites):
         raise MisconfigurationException(

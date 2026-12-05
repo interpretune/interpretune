@@ -86,4 +86,4 @@ venngram:
   # (#1026), so this generation must carry a verified row for every architecture the suite supports
   # (tests/core/mapped_architectures.py), including MistralForCausalLM, Qwen3ForCausalLM and Qwen3_5ForCausalLM.
   registries:
-    - hub-dataset:speediedan/venngram-registry/index@2d631edc53590d9b3e73d48c695724456686445d
+    - hub-dataset:speediedan/venngram-registry/index@df16ef0165b393313701b7ac1c52af686f300467

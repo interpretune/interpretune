@@ -294,7 +294,7 @@ def export_book(
     if writer.operands:
         body["operands"] = writer.operand_documents(name, sidecar_dir)
     document = {
-        "schema_version": book_mod.PINS_SCHEMA if pins else book_mod.SCHEMA_VERSION,
+        "schema_version": book_mod.SCHEMA_VERSION,
         "name": name,
         "portability": "checkpoint",
         "applies_to": {"models": [{"id": model_id, "revision": revision}]},

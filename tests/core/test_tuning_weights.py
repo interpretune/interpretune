@@ -69,7 +69,7 @@ class TinyDecoder(nn.Module):
 
 # venngram's schema-5 golden map shape: each linear row records its measured layout (nn.Linear stores [out, in])
 MAP = {
-    "schema_version": 5,
+    "schema_version": 7,
     "architecture": "TinyDecoder",
     "components": {
         "embed": {"module": "embed", "kind": "embed", "layout": "in_out"},
@@ -81,7 +81,6 @@ MAP = {
 }
 UNMAPPED_LAYOUT = {
     **MAP,
-    "schema_version": 4,
     "components": {k: {f: v for f, v in row.items() if f != "layout"} for k, row in MAP["components"].items()},
 }
 
@@ -107,7 +106,7 @@ def _treatment(weights, operands=None, sets=None):
         "name": "edit",
         "model": {"id": "tiny", "revision": "r1"},
         "book": {
-            "schema_version": 2,
+            "schema_version": 13,
             "name": "tiny",
             "portability": "checkpoint",
             "applies_to": {"models": [{"id": "tiny", "revision": "r1"}]},
@@ -374,7 +373,7 @@ def _stage_doc(ops, tokens="all", site="mlp.out.hook_in"):
         "name": "neurons",
         "model": {"id": "tiny", "revision": "r1"},
         "book": {
-            "schema_version": 1,
+            "schema_version": 13,
             "name": "tiny",
             "portability": "checkpoint",
             "applies_to": {"models": [{"id": "tiny", "revision": "r1"}]},

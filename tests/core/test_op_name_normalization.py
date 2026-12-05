@@ -229,7 +229,7 @@ class TestNonOpYamlIsNotParsedAsOps:
         (op_dir / "it_component.yaml").write_text(self._MANIFEST, encoding="utf-8")
         (op_dir / "books").mkdir()
         (op_dir / "books" / "book.yaml").write_text(
-            "schema_version: 12\nsets:\n  a: x\nlens:\n  K: 10\n", encoding="utf-8"
+            "schema_version: 13\nsets:\n  a: x\nlens:\n  K: 10\n", encoding="utf-8"
         )
         (op_dir / "specs.yml").write_text("model_specs:\n  fam: {}\n", encoding="utf-8")
 
