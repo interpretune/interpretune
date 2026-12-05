@@ -47,26 +47,72 @@ ledger = RemoteCheckpointLedger(start)
 
 
 def apply_roles(model, roles):
-    site = model.model.layers[12]
-    site.output = site.output + roles["intervention:steer"]  # check the module's output type first
+    site = model.transformer.h[0]  # GPT-2
+    hidden = site.output
+    site.output = hidden + roles["intervention:steer"].to(hidden.dtype)
 
 
 def loss_fn(model, batch):
-    return model.lm_head.output[:, -1, target_id].mean()
+    return -model.lm_head.output[:, -1].float().log_softmax(-1)[:, target_id].mean()
+
+
+def edit_device(model):
+    return model.transformer.h[0].output.device
 
 
 for chunk in chunks:  # each chunk is a few batches: one bounded remote job
     returned, losses = run_remote_chunk(model, ledger.committed, chunk, apply_roles, loss_fn,
-                                        optimizer_kwargs={"lr": 1e-2}, remote=True)
+                                        optimizer_kwargs={"lr": 1e-2}, activation_device=edit_device, remote=True)
     ledger.commit(returned)
 ```
 
 A decoder block may return its hidden states as a tensor rather than a tuple: indexing `output[0]` then selects the
 first batch row alone, so check what the site's module returns before editing it.
 
-A tensor returned on the meta device is refused: an NDIF key without the trusted tag runs sessions against a meta
-model, so such a chunk trained nothing. The mode is tested in process, through nnsight's local simulation, and in a
-separate process that holds its own copy of the model and returns only the saved values; it has not yet been run
-against NDIF itself.
+An NDIF sandbox may expose base parameters on the meta device while its forward activations live on CUDA.
+`activation_device` reads the actual device in a setup trace on the chunk's first batch. The chunk places all
+trainable tensors on that device and refuses meta placement. Use a deterministic forward for parity across
+chunk sizes. A hosted GPT-2 probe verified that an untrusted session can update a steering vector placed this way.
+[Hosted probe](https://github.com/interpretune/interpretune/issues/775#issuecomment-7350976030)
+
+### Fixed-step schedules
+
+`interpretune.tuning.remote_schedule.compile_remote_schedule` builds a bounded plan on the client using
+Fine-Tuning Scheduler and Venngram. Phases cumulatively thaw tensors selected by `role:adapter[:name]` and
+`role:intervention[:name]`. The plan accepts only role selectors and increasing global `max_transition_step`
+boundaries. The final phase ends at `total_steps`. All phases use one AdamW configuration and learning rate.
+The schedule identity binds those settings to the checkpoint. The ordinary remote tunable view continues to
+refuse attaching a local optimizer to the model.
+
+```python
+from interpretune.tuning.remote_schedule import compile_remote_schedule
+
+params = {"intervention:steer": torch.zeros(hidden_size), "adapter:offset": torch.zeros(hidden_size)}
+schedule = {
+    0: {"params": ["role:intervention:steer"], "max_transition_step": 2},
+    1: {"params": ["role:adapter:offset"]},
+}
+plan = compile_remote_schedule(schedule, repo_id, revision, params, total_steps=4, lr=1e-2)
+ledger = RemoteCheckpointLedger(RemoteChunkState(plan.identity, chunk_index=0, step=0, params=params))
+
+
+def apply_scheduled_roles(model, roles):
+    apply_roles(model, roles)
+    site = model.transformer.h[1]
+    hidden = site.output
+    site.output = hidden + roles["adapter:offset"].to(hidden.dtype)
+
+
+for start, stop in ((0, 2), (2, 4)):
+    returned, losses = plan.run_chunk(
+        model, ledger.committed, batches[start:stop], apply_scheduled_roles, loss_fn, activation_device=edit_device
+    )
+    ledger.commit(returned)
+```
+
+The runner accepts a chunk that ends at or before the current phase boundary. Resume with the same plan,
+a checkpoint reconstructed with `RemoteChunkState.from_portable()` and batches starting at its data cursor.
+The client validates the plan and phase, and the remote session runs the existing tensor-only chunk.
+The fixed-step path is exercised against a local FTS run, including optimizer state across chunk boundaries.
 
 Concrete example usage for this adapter is to come; it is tracked in [interpretune#812](https://github.com/interpretune/interpretune/issues/812).
