@@ -11,6 +11,7 @@
 [![codecov](https://codecov.io/gh/interpretune/interpretune/branch/main/graph/badge.svg)](https://codecov.io/gh/interpretune/interpretune)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue)](https://github.com/interpretune/interpretune/blob/main/pyproject.toml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green)](./LICENSE)
+[![DOI pending](https://img.shields.io/badge/DOI-pending-lightgrey)](#citing-interpretune)
 
 </div>
 
@@ -229,6 +230,19 @@ to find priority items and good first issues, the
 `help wanted` items, and the [roadmap](#roadmap) above orients where things are headed. Thank you
 in advance for contributing to the open-source interpretability ecosystem — every issue, doc fix,
 and PR genuinely helps.
+
+## Citing Interpretune
+
+Use [CITATION.cff](./CITATION.cff) to cite Interpretune. Include the full commit SHA when citing
+a development snapshot. A Zenodo DOI will be available after the first software release is archived.
+
+```bibtex
+@software{dale_interpretune,
+  author = {Dale, Dan},
+  title = {Interpretune},
+  url = {https://github.com/interpretune/interpretune}
+}
+```
 
 ## License
 

@@ -97,11 +97,20 @@ release, naming the version. Do not create the tag until the answer names it.
 
 ## Phase 4: publish
 
-1. Create the tag `vX.Y.Z` on the candidate sha (on `main`, or on `release/X.Y.x` for a fix release) and a GitHub
-   Release from it, with the release notes stating what the release leaves out (#259's reviewed list). The release
-   event runs
-   `.github/workflows/release_pypi.yml`: `build-package`, `upload-package` (the built files attached to the Release)
-   and `publish-package-testpypi` (TestPyPI, after a three-minute delay, by trusted publishing).
+1. Once authorized, confirm that the release tag is unused and the candidate SHA is still the one validated in Phase 2.
+   Confirm that the organization repository has a TestPyPI trusted publisher for `release_pypi.yml`. From the
+   maintainer's authenticated GitHub CLI, publish the release and tag together, naming the full candidate SHA.
+   The notes include the exclusions reviewed in #259. For the first alpha, use the prerelease flag.
+
+   ```bash
+   gh release create "$release_tag" --repo interpretune/interpretune --target "$candidate_sha" \
+     --prerelease --title "Interpretune ${release_tag#v}" --notes-file "$release_notes"
+   ```
+
+   Verify the published release and resolved tag SHA. The published event starts `release_pypi.yml` to build the
+   package, attach the files to the GitHub Release and upload to TestPyPI through trusted publishing. The same
+   [GitHub Release triggers the Zenodo archive](https://help.zenodo.org/docs/vcs/archive-software/vcs-upload/).
+   It archives the tagged source. A tag alone does not start that archive.
 1. **The PyPI job is commented out** in that workflow (`publish-package-pypi`). Enabling it, after a TestPyPI
    rehearsal, is the publish-workflow row of #259, still open.
 
@@ -113,5 +122,33 @@ release, naming the version. Do not create the tag until the answer names it.
 1. **Post-publish smoke test** (a #259 row, not automated yet): the quickstart (#254), unauthenticated and CPU-only,
    in that environment.
 1. **Docs.** Read the Docs builds the tag, and the stable version points at it.
+1. **Zenodo citation.** Find the public record for the exact GitHub tag. The first archived release gets a concept
+   DOI for Interpretune and a version DOI for that release. Later releases get their own version DOI under the same
+   concept. Query by the tagged source URL so another project's record or a newer release cannot supply the DOI.
+
+   ```bash
+   archive_url="https://github.com/interpretune/interpretune/tree/$release_tag"
+   curl -fsSG 'https://zenodo.org/api/records' \
+     --data-urlencode "q=related.identifier:\"$archive_url\"" \
+     --data-urlencode 'all_versions=true' |
+     jq -e --arg url "$archive_url" --arg tag "$release_tag" '
+       if .hits.total > (.hits.hits | length) then error("archive search returned a partial result") else . end
+       |
+       [.hits.hits[]
+         | select(.metadata.version == $tag or .metadata.version == ($tag | ltrimstr("v")))
+         | select(any(.metadata.related_identifiers[]?; .identifier == $url))]
+       | if length == 1 and .[0].doi and .[0].conceptdoi and .[0].doi != .[0].conceptdoi
+            and .[0].metadata.publication_date then
+           .[0] | {conceptdoi, doi, publication_date: .metadata.publication_date}
+         else error("expected one archived record for the exact release tag") end'
+   ```
+
+   Verify that both DOI links resolve. In a follow-up PR on `main`, use the latest published software version
+   without the leading `v` and its publication date for `version` and `date-released`. Under `identifiers`, add the concept DOI
+   once with `type: doi` and description "Interpretune (all versions)". Append the version DOI with `type: doi`
+   and the tag in the description. Preserve earlier DOI entries. On the first archive, replace the README's pending
+   badge with the concept DOI badge and add the concept DOI to its BibTeX entry. Subsequent releases keep that badge.
+   Validate the citation file and leave the released tag at the archived commit. For a fix release, also update
+   the citation file on its release branch with that branch's published version and date.
 1. **Close the loop.** Close or update the issues the release delivers, open a new `## [Unreleased]` section in the
    CHANGELOG, and record in #259 what the release did and did not include.
