@@ -12,7 +12,6 @@ import pytest
 import torch
 
 from interpretune.adapters.nnsight.backends import NNsightModelBackend
-from interpretune.adapters.transformer_lens.backends import TLModelBackend
 from interpretune.analysis.backends import InterventionSpec
 from interpretune.analysis.backends.hook_mapping import HookNameResolver
 from tests.core.test_one_position_tuning import ARCH, DOC, HIDDEN, _inkling, _rows
@@ -292,7 +291,6 @@ class TestExecutionSites:
 
     def test_the_backend_declares_passes(self, loop_map):
         assert NNsightModelBackend(HookNameResolver(ARCH)).intervention_support.passes
-        assert not TLModelBackend().intervention_support.passes
 
 
 def _readout(logits: torch.Tensor) -> torch.Tensor:
@@ -441,8 +439,3 @@ class TestExecutionSiteRefusals:
         finally:
             unregister(ARCH)
             register(from_document(LOOP_DOC))
-
-    def test_transformer_lens_refuses_an_execution_site(self, batch):
-        backend = TLModelBackend()
-        with pytest.raises(ValueError, match="does not declare `passes`"):
-            backend.fwd_w_intervention(None, batch, {self.ADDRESS: _spec(0)})

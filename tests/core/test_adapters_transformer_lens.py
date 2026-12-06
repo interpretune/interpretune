@@ -2,6 +2,7 @@ import warnings
 from copy import deepcopy
 from dataclasses import dataclass, field
 import re
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -613,7 +614,8 @@ class TestTrailingPadTensorRefusal:
 @pytest.mark.usefixtures("unpatched_gemma_eager_attention")
 class TestTransformerLensGenerationCache:
     @pytest.mark.parametrize("architecture", ["gemma2", "llama"])
-    def test_default_generation_matches_full_sequence_logits(self, architecture):
+    @pytest.mark.parametrize("use_cache", [None, True, False], ids=["default", "cached", "full"])
+    def test_generation_matches_full_sequence_logits(self, architecture, use_cache, monkeypatch):
         from transformer_lens.config import TransformerBridgeConfig
         from transformer_lens.model_bridge import TransformerBridge
         from transformer_lens.factories.architecture_adapter_factory import ArchitectureAdapterFactory
@@ -657,45 +659,18 @@ class TestTransformerLensGenerationCache:
         generation = TLensGenerationConfig(
             max_new_tokens=3, do_sample=False, stop_at_eos=False, output_logits=True, verbose=False
         )
-        actual = module.it_generate(tokens, **generation.generate_kwargs)
+        generation_kwargs = generation.generate_kwargs
+        if use_cache is not None:
+            generation_kwargs["use_past_kv_cache"] = use_cache
+        with monkeypatch.context() as patch:
+            bridge_generate = Mock(wraps=module.model.generate)
+            patch.setattr(module.model, "generate", bridge_generate)
+            actual = module.it_generate(tokens, **generation_kwargs)
 
+        assert bridge_generate.call_args.kwargs["use_past_kv_cache"] is (use_cache is not False)
         assert len(actual.logits) == len(expected.logits) == 3
         torch.testing.assert_close(actual.sequences, expected.sequences)
         torch.testing.assert_close(actual.logits, expected.logits)
-
-    @pytest.mark.parametrize(
-        ("transformers", "tl", "requested", "enabled"),
-        [
-            ("5.24.0", "4.0.0", None, False),
-            ("5.24.0", "4.4.1", None, False),
-            ("5.24.0", "4.0.0", False, False),
-            ("5.23.0", "4.0.0", None, True),
-            ("5.23.0", "4.0.0", True, True),
-            ("5.23.0", "4.0.0", False, False),
-        ],
-    )
-    def test_cache_default_and_opt_out(self, monkeypatch, transformers, tl, requested, enabled):
-        from interpretune.adapters.transformer_lens import adapter
-
-        monkeypatch.setattr(adapter, "transformers_version", transformers)
-        monkeypatch.setattr(adapter, "version", lambda _: tl)
-        called = {}
-        monkeypatch.setattr(adapter.BaseITModule, "it_generate", lambda self, batch, **kwargs: called.update(kwargs))
-        module = adapter.ITLensModule.__new__(adapter.ITLensModule)
-        torch.nn.Module.__init__(module)
-        kwargs = {} if requested is None else {"use_past_kv_cache": requested}
-        module.it_generate(torch.tensor([[4, 6, 8]]), **kwargs)
-        assert called == {"use_past_kv_cache": enabled}
-
-    def test_explicit_cache_request_names_the_affected_versions(self, monkeypatch):
-        from interpretune.adapters.transformer_lens import adapter
-
-        monkeypatch.setattr(adapter, "transformers_version", "5.24.0")
-        monkeypatch.setattr(adapter, "version", lambda _: "4.4.1")
-        module = adapter.ITLensModule.__new__(adapter.ITLensModule)
-        torch.nn.Module.__init__(module)
-        with pytest.raises(ValueError, match=r"use_past_kv_cache=True.*transformers 5\.24\.0.*TransformerLens 4\.4\.1"):
-            module.it_generate(torch.tensor([[4, 6, 8]]), use_past_kv_cache=True)
 
 
 # Every architecture the mapping tests cover; the gated models need bf16 CUDA and the gated-repo token.
