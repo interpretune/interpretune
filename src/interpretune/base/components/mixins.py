@@ -422,8 +422,24 @@ class ClassificationMixin:
         """Resolve the configured label strings to token ids on the model's device."""
         it_cfg, tokenizer = self.it_cfg, self.datamodule.tokenizer
         token_ids = tokenizer.convert_tokens_to_ids(it_cfg.classification_mapping)
-        device = self.device if isinstance(self.device, torch.device) else self.output_device
-        it_cfg.classification_mapping_indices = torch.tensor(token_ids, device=device)
+        it_cfg.classification_mapping_indices = torch.tensor(token_ids, device=self._mapping_device())
+
+    def _mapping_device(self) -> torch.device | None:
+        return self.device if isinstance(self.device, torch.device) else self.output_device
+
+    def classification_indices(self, device: torch.device | str | None = None) -> torch.Tensor | None:
+        """The classification mapping's token ids on ``device`` (the module's by default), moving the config's copy.
+
+        Under Lightning, ``setup()`` runs before the strategy moves the module to its accelerator. The ids live on the
+        config, not as a buffer, so that move leaves them behind; resolving the device here keeps them with the module.
+        """
+        indices = self.it_cfg.classification_mapping_indices
+        if indices is None:
+            return None
+        target = self._mapping_device() if device is None else torch.device(device)
+        if target is not None and indices.device != target:
+            indices = self.it_cfg.classification_mapping_indices = indices.to(target)
+        return indices
 
     def standardize_logits(self, logits: torch.Tensor) -> torch.Tensor:
         """Reshape logits to the invariant ``[batch, positions, answers]``.
@@ -440,7 +456,7 @@ class ClassificationMixin:
             logits = logits.unsqueeze(1)
         if logits.shape[-1] != self.it_cfg.num_labels:
             # Only use custom mapping if generative_step_cfg is enabled and indices are set
-            if (mapping_indices := self.it_cfg.classification_mapping_indices) is not None:
+            if (mapping_indices := self.classification_indices(logits.device)) is not None:
                 map_indices = mapping_indices
             else:
                 raise ValueError("The logits shape does not match the expected number of labels.")
@@ -452,8 +468,12 @@ class ClassificationMixin:
         return logits
 
     def labels_to_ids(self, labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Map label indices to their token ids via the classification mapping, returning the labels too."""
-        return torch.take(self.it_cfg.classification_mapping_indices, labels), labels
+        """Map label indices to their token ids via the classification mapping, returning the labels on its device."""
+        indices = self.classification_indices()
+        if indices is None:
+            raise ValueError("labels_to_ids needs `classification_mapping` set on the module's config")
+        labels = torch.as_tensor(labels, device=indices.device)
+        return torch.take(indices, labels), labels
 
     def logits_and_labels(
         self, batch: BatchEncoding, batch_idx: int

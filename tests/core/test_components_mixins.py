@@ -693,6 +693,63 @@ class TestClassificationMixin:
         assert torch.equal(returned_labels, labels.to(module.device))
 
 
+class _MovedClassifier:
+    """``ClassificationMixin``'s mapping methods on a module whose mapping was resolved on the CPU at ``setup()``,
+    as under Lightning before the strategy moves the module to its accelerator."""
+
+    def __init__(self):
+        from types import SimpleNamespace
+
+        from interpretune.base.components.mixins import ClassificationMixin
+
+        class M(ClassificationMixin):
+            def __init__(self):
+                self.it_cfg = SimpleNamespace(
+                    classification_mapping_indices=torch.tensor([3, 8]),
+                    num_labels=2,
+                    generative_step_cfg=SimpleNamespace(enabled=False),
+                )
+                self.device = torch.device("cpu")
+                self.output_device = None
+
+        self.module = M()
+
+
+class TestClassificationMappingFollowsTheModule:
+    """The mapping's token ids follow the module to the device it runs on (here the ``meta`` device, a move with no
+    accelerator): the labels, the selected logits and the config's copy."""
+
+    MOVED = torch.device("meta")
+
+    def test_labels_follow_the_module(self):
+        m = _MovedClassifier().module
+        m.device = self.MOVED
+        ids, labels = m.labels_to_ids(torch.tensor([1, 0]))
+        assert ids.device == self.MOVED and labels.device == self.MOVED
+        assert m.it_cfg.classification_mapping_indices.device == self.MOVED
+
+    def test_logits_are_selected_on_their_device(self):
+        m = _MovedClassifier().module
+        m.device = self.MOVED
+        out = m.standardize_logits(torch.zeros(2, 5, 10))
+        assert out.device == self.MOVED and out.shape == (2, 1, 2)
+        assert m.it_cfg.classification_mapping_indices.device == self.MOVED
+
+    def test_values_are_unchanged_where_nothing_moved(self):
+        m = _MovedClassifier().module
+        logits = torch.arange(2 * 3 * 10, dtype=torch.float32).reshape(2, 3, 10)
+        assert torch.equal(m.standardize_logits(logits), logits[:, -1:, [3, 8]])
+        ids, labels = m.labels_to_ids(torch.tensor([1, 0]))
+        assert ids.tolist() == [8, 3] and labels.tolist() == [1, 0]
+        assert m.it_cfg.classification_mapping_indices.device == torch.device("cpu")
+
+    def test_labels_without_a_mapping_are_refused_by_name(self):
+        m = _MovedClassifier().module
+        m.it_cfg.classification_mapping_indices = None
+        with pytest.raises(ValueError, match="classification_mapping"):
+            m.labels_to_ids(torch.tensor([1, 0]))
+
+
 def test_enable_activation_checkpointing_uses_current_name(recwarn):
     """Activation checkpointing is enabled without transformers 5.24's warning for the deprecated name."""
     from transformers import GPT2Config, GPT2LMHeadModel

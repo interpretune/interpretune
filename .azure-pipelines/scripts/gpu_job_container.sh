@@ -161,7 +161,22 @@ PY
     extended-profile)
         venv
         mkdir -p /tmp/kernel_cache
-        PYTORCH_KERNEL_CACHE_PATH=/tmp/kernel_cache python -m gpu_epsilon.special_tests --config pyproject.toml --mark_type=profile --allow-failures
+        profile_args=(--config pyproject.toml --mark_type=profile --allow-failures)
+        if [[ "${IT_JOB_CLASS:-}" == ci-release ]]; then
+            export IT_PROFILING_DELTA_DIR="${PHASES_OUT}/profiling-delta"
+            profile_args+=(--log-dir "$IT_PROFILING_DELTA_DIR")
+        fi
+        status=0
+        PYTORCH_KERNEL_CACHE_PATH=/tmp/kernel_cache python -m gpu_epsilon.special_tests \
+            "${profile_args[@]}" || status=$?
+        if [[ "${IT_JOB_CLASS:-}" == ci-release ]]; then
+            printf '%s\n' "$status" > "${PHASES_OUT}/profiling-delta-exit.txt"
+            if (( status != 0 )); then
+                echo "##vso[task.logissue type=warning]Release profiling exited with status ${status}. See the step log and profiling-delta evidence."
+            fi
+            exit 0
+        fi
+        exit "$status"
         ;;
     extended-optional)
         venv

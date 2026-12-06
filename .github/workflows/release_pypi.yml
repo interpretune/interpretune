@@ -86,6 +86,8 @@ jobs:
     needs: build-package
     # only upload package assets with new release
     if: github.event_name == 'release'
+    permissions:
+      contents: write
     steps:
     - uses: actions/checkout@v4
     - uses: actions/download-artifact@v4
@@ -105,8 +107,7 @@ jobs:
     needs: build-package
     permissions:
       id-token: write
-    # only publish packages with new tags or release
-    if: startsWith(github.event.ref, 'refs/tags') || github.event_name == 'release'
+    if: github.event_name == 'release'
     steps:
     - uses: actions/checkout@v4
     - uses: actions/download-artifact@v4
@@ -123,6 +124,8 @@ jobs:
 
     - name: Publish to Test PyPI
       uses: pypa/gh-action-pypi-publish@v1.8.14
+      with:
+        repository-url: https://test.pypi.org/legacy/
 
 #   publish-package-pypi:
 #     runs-on: ubuntu-22.04

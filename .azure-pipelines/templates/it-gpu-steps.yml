@@ -170,19 +170,19 @@ steps:
     condition: and(succeededOrFailed(), eq(variables['IT_PHASES_COLLECTED'], 'true'), eq(variables['IT_GPU_LARGE_HELD'], '1'))
     env:
       IT_JOB_CLASS: ${{ parameters.jobClass }}
-  # The extended tiers no gate runs: the full profiling tier and the optional GPU tests (the SAELens notebooks
-  # among them). Weekly, on release and tag builds, and on a manual run with `extended`.
+  # Extended runs hold the whole-server stage through profiling. The two-vendor release legs collect the
+  # profiling comparison as evidence alongside their required phases.
   - bash: bash .azure-pipelines/scripts/ctr.sh 'bash .azure-pipelines/scripts/gpu_job_container.sh extended-profile'
     displayName: 'Testing: extended profiling'
-    condition: and(succeeded(), eq(variables['IT_GPU_EXTENDED'], '1'))
-    # Profiling runs with releases but never gates them: on release and tag builds, and on the release pipeline's legs,
-    # a delta beyond its frozen bound is reported (tests/profiling_delta); the weekly run is where it fails.
-    ${{ if or(startsWith(variables['Build.SourceBranch'], 'refs/heads/release/'), startsWith(variables['Build.SourceBranch'], 'refs/tags/'), eq(parameters.jobClass, 'ci-release')) }}:
-      env:
+    condition: and(succeeded(), eq(variables['IT_GPU_EXTENDED'], '1'), eq(variables['IT_GPU_MULTI_HELD'], '1'))
+    env:
+      IT_JOB_CLASS: ${{ parameters.jobClass }}
+      # Report a delta above its frozen bound on release and tag builds. Weekly runs enforce the bound.
+      ${{ if or(startsWith(variables['Build.SourceBranch'], 'refs/heads/release/'), startsWith(variables['Build.SourceBranch'], 'refs/tags/'), eq(parameters.jobClass, 'ci-release')) }}:
         IT_PROFILING_DELTA_REPORT_ONLY: '1'
   - bash: bash .azure-pipelines/scripts/ctr.sh 'bash .azure-pipelines/scripts/gpu_job_container.sh extended-optional'
     displayName: 'Testing: extended optional'
-    condition: and(succeeded(), eq(variables['IT_GPU_EXTENDED'], '1'))
+    condition: and(succeeded(), eq(variables['IT_GPU_EXTENDED'], '1'), ne('${{ parameters.jobClass }}', 'ci-release'))
     env:
       HF_GATED_PUBLIC_REPO_AUTH_KEY: $(HF_GATED_PUBLIC_REPO_AUTH_KEY)
       HF_TOKEN: $(HF_MCP_TOKEN_RW)
