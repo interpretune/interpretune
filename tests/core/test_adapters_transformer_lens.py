@@ -102,14 +102,12 @@ LLAMA3_EXPECTATIONS = ArchitectureExpectations(
     canonical_attn_pattern=r"model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj)\.weight",
     canonical_mlp_pattern=r"model\.layers\.\d+\.mlp\.(gate_proj|up_proj|down_proj)\.weight",
     canonical_embed_pattern=r"model\.(embed_tokens|lm_head)\.weight",
-    # Mapping counts, measured on TransformerLens 4.0 with the model loaded unquantized (see LightningTLBridgeLlama3).
-    # 424 TL params: 28 layers * (4 attn weights + 4 attn biases + 3 mlp weights + 2 mlp biases + ln1.w + ln2.w)
-    # + embed.W_E + ln_final.w + unembed.W_U + unembed.b_U; a rotary model gets no pos_embed.W_pos under 4.0.
-    # Every TL param maps except the 168 synthetic biases (28 * 6) the bridge zero-fills for a bias-free model, and
-    # all 255 canonical params map (lm_head's weight is tied to the embedding).
-    expected_mapped_tl_count=256,
-    expected_unmapped_tl_count=168,  # synthetic attn/mlp biases only
-    expected_mapped_canonical_count=255,
+    # 424 TL names: 28 layers * (4 attn weights + 4 attn biases + 3 mlp weights + 2 mlp biases + ln1.w + ln2.w)
+    # + embed.W_E + ln_final.w + unembed.W_U + unembed.b_U. The 168 synthetic attention/MLP biases and the
+    # unembedding bias buffer are untraced. All 254 canonical params map (lm_head's weight is tied to the embedding).
+    expected_mapped_tl_count=255,
+    expected_unmapped_tl_count=169,
+    expected_mapped_canonical_count=254,
     expected_unmapped_canonical_count=0,
 )
 
@@ -126,14 +124,14 @@ GEMMA2_EXPECTATIONS = ArchitectureExpectations(
     canonical_attn_pattern=r"model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj)\.weight",
     canonical_mlp_pattern=r"model\.layers\.\d+\.mlp\.(gate_proj|up_proj|down_proj)\.weight",
     canonical_embed_pattern=r"model\.(embed_tokens)\.weight",
-    # Mapping counts, measured on TransformerLens 4.0. 394 TL params: 26 layers * (4 attn weights + 4 attn biases
-    # + 3 mlp weights + 2 mlp biases + ln1.w + ln2.w) + embed.W_E + ln_final.w + unembed.W_U + unembed.b_U.
-    # Every TL param maps except the 156 synthetic biases (26 * 6). Of the 289 canonical params, the 52 unmapped
-    # are each block's post_attention_layernorm and post_feedforward_layernorm: the bridge names them
-    # ln1_post/ln2_post, but tl_named_parameters() does not emit them.
-    expected_mapped_tl_count=238,
-    expected_unmapped_tl_count=156,  # synthetic attn/mlp biases only
-    expected_mapped_canonical_count=237,
+    # 394 TL names: 26 layers * (4 attn weights + 4 attn biases + 3 mlp weights + 2 mlp biases + ln1.w + ln2.w)
+    # + embed.W_E + ln_final.w + unembed.W_U + unembed.b_U. The 156 synthetic attention/MLP biases and the
+    # unembedding bias buffer are untraced. Of the 288 canonical params, the 52 unmapped are each block's
+    # post_attention_layernorm and post_feedforward_layernorm. The bridge names them ln1_post/ln2_post,
+    # but tl_named_parameters() does not emit them.
+    expected_mapped_tl_count=237,
+    expected_unmapped_tl_count=157,
+    expected_mapped_canonical_count=236,
     expected_unmapped_canonical_count=52,
     hf_block_norms=(
         "input_layernorm",
@@ -170,15 +168,14 @@ GPT2_EXPECTATIONS = ArchitectureExpectations(
     canonical_attn_pattern=r"model\.blocks\.\d+\._original_component\.attn\.(q|k|v|o)\._original_component\.(weight|bias)",
     canonical_mlp_pattern=r"model\.blocks\.\d+\._original_component\.mlp\._original_component\.(c_fc|c_proj)\._original_component\.(weight|bias)",
     canonical_embed_pattern=r"model\.(embed|pos_embed|unembed)\._original_component\.(weight|bias)",
-    # Mapping counts: 12 layers * (8 attn + 4 mlp + 4 LayerNorm) + 4 embed/pos_embed/unembed + 2 ln_final = 198 TL
-    # params. TransformerLens 4.0 gives LayerNorms TL-style names (`blocks.N.ln1.w`, `ln_final.b`, ...); before it
-    # they had none, the TL count was 148 and the 50 LayerNorm params were the unmapped canonical remainder.
-    # Canonical: 221 = 197 reached (198 TL names, embed and unembed sharing one tensor) + the 24 joint QKV weights and
+    # 198 TL names: 12 layers * (8 attn + 4 mlp + 4 LayerNorm) + 4 embed/pos_embed/unembed tensors + 2 ln_final.
+    # Only the synthetic unembedding bias buffer is untraced.
+    # Canonical: 220 = 196 reached (197 traced names, tied embed/unembed weights) + the 24 joint QKV weights and
     # biases (12 * 2), which no TL name reaches: their q/k/v splits are strided views of them, so each is thawed with
     # its splits as a storage alias.
-    expected_mapped_tl_count=198,
-    expected_unmapped_tl_count=0,
-    expected_mapped_canonical_count=197,
+    expected_mapped_tl_count=197,
+    expected_unmapped_tl_count=1,
+    expected_mapped_canonical_count=196,
     expected_unmapped_canonical_count=24,
     hf_block_path="transformer.h.{i}",
     hf_block_norms=("ln_1", "ln_2"),
@@ -214,14 +211,13 @@ GPT2_PROCESSED_EXPECTATIONS = ArchitectureExpectations(
     canonical_attn_pattern=r"model\.blocks\.\d+\._original_component\.attn\.(q|k|v|o)\._original_component\.(weight|bias)",
     canonical_mlp_pattern=r"model\.blocks\.\d+\._original_component\.mlp\._original_component\.(c_fc|c_proj)\._original_component\.(weight|bias)",
     canonical_embed_pattern=r"model\.(embed|pos_embed|unembed)\._original_component\.(weight|bias)",
-    # TL counts match unprocessed GPT-2: 198, LayerNorms included (see GPT2_EXPECTATIONS).
-    # Compatible mode adds extra canonical params: 222 total (vs 221 for unprocessed)
-    # Canonical: 198 reached + 24 unreached = 222 total (embed/unembed not shared with processed mode)
+    # The 198 TL names match unprocessed GPT-2, including the untraced unembedding bias buffer.
+    # Compatible mode has 197 reached + 24 unreached canonical params, with separate embed and unembed weights.
     # Unreached: the 24 joint QKV params (12*2). Compatible mode materializes the q/k/v splits as tensors of their own,
     # so the joints share no storage with them and the forward pass never uses them: nothing couples them either.
-    expected_mapped_tl_count=198,
-    expected_unmapped_tl_count=0,
-    expected_mapped_canonical_count=198,
+    expected_mapped_tl_count=197,
+    expected_unmapped_tl_count=1,
+    expected_mapped_canonical_count=197,
     expected_unmapped_canonical_count=24,  # QKV joint params (compatible mode)
     expected_uncoupled_canonical_count=24,
     hf_block_path="transformer.h.{i}",
@@ -748,9 +744,9 @@ class TestBridgeViewArchitectures:
 
     @pytest.mark.parametrize("session_fixture, arch_expectations", ARCH_MAPPING_CASES)
     def test_trace_covers_the_model(self, request, session_fixture: str, arch_expectations: ArchitectureExpectations):
-        """Every TransformerLens name traces to parameters except the synthesized zero biases, and every parameter
-        the model uses is reached by a name or thawed with one (a fused projection's storage alias, a norm
-        TransformerLens does not name)."""
+        """Every TransformerLens name traces to parameters except synthetic biases, and every parameter the model
+        uses is reached by a name or thawed with one (a fused projection's storage alias, a norm TransformerLens
+        does not name)."""
         module, view = self._view(request, session_fixture)
         arch = arch_expectations
         tl_params = self._validate_tl_param_structure(module.model, arch)
@@ -758,7 +754,11 @@ class TestBridgeViewArchitectures:
         traced = dict(view.to_physical(list(n for n in tl_params if n not in view.untraced)))
         assert len(traced) == arch.expected_mapped_tl_count, f"[{arch.model_name}] traced {len(traced)}"
         assert len(view.untraced) == arch.expected_unmapped_tl_count, f"[{arch.model_name}] {view.untraced[:10]}"
-        assert all(not tl_params[n].any() for n in view.untraced), f"[{arch.model_name}] an untraced name is not zero"
+        assert "unembed.b_U" in view.untraced
+        assert tl_params["unembed.b_U"] is module.model.unembed.original_component.get_buffer("bias")
+        assert all(not tl_params[n].any() for n in view.untraced if n != "unembed.b_U"), (
+            f"[{arch.model_name}] an untraced attention or MLP bias is not zero"
+        )
         reached = {p for ps in traced.values() for p in ps}
         assert reached <= set(physical)
         unreached = set(physical) - reached
