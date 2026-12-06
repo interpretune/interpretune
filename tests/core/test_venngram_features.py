@@ -1,9 +1,13 @@
 """Feature targets and table-sourced values (#887, slice 3b): the two feature paths and the transform pipeline."""
 
+from dataclasses import replace
+
 import pytest
 import torch
 
 pytest.importorskip("venngram", reason="the venngram extra is not installed")
+
+from venngram.treatment import Visit  # noqa: E402
 
 from interpretune.testing.venngram_books import treatment_book
 from interpretune.analysis.backends.capabilities import (
@@ -55,7 +59,7 @@ def _treatment(ops, *, site=SITE, tokens="last", sets=None):
                 "name": "feature-treatment",
                 "model": {"id": "m", "revision": "r1"},
                 "book": {
-                    "schema_version": 13,
+                    "schema_version": 14,
                     "name": "features",
                     "portability": "checkpoint",
                     "applies_to": {"models": [{"id": "m", "revision": "r1"}]},
@@ -367,6 +371,14 @@ class TestAnalysisBackendPath:
     def _treatment(self, **value):
         return _treatment([_op("replace", **value)], site=self.SITE, tokens=self.TOKENS)
 
+    def test_a_stage_bound_to_one_pass_is_refused_rather_than_applied_at_every_pass(self):
+        treatment = self._treatment(dose=2.5)
+        bound = replace(
+            treatment, stages=tuple(replace(stage, visit=Visit(layers=(1,), passes=2)) for stage in treatment.stages)
+        )
+        with pytest.raises(MisconfigurationException, match="pass 2 of layers .*writes at every pass"):
+            treatment_feature_interventions(bound, support=TRANSCODER)
+
     def test_a_replace_becomes_one_tuple_per_member_and_position(self):
         tuples = treatment_feature_interventions(self._treatment(dose=2.5), support=TRANSCODER)
         assert sorted(tuples) == sorted(
@@ -573,7 +585,7 @@ def _graph_treatment(tmp_path, ops, nodes=NODES, value_shape=None, tc_kind="tran
     path = tmp_path / "reasoning.yaml"
     path.write_text(yaml.safe_dump(graph), encoding="utf-8")
     book = {
-        "schema_version": 13,
+        "schema_version": 14,
         "name": "transfer",
         "sets": {"universe": universe or {"features": "tc", "layers": [1], "units": [7, 8, 9]}},
         "graphs": {"reasoning": {"file": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}},

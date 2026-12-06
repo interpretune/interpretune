@@ -1,6 +1,8 @@
 """Weight-space interventions (#961): venngram ops on parameters, materialized reversibly, checked against
 venngram's parameter op vectors and against their activation counterparts."""
 
+from dataclasses import replace
+
 import pytest
 import torch
 from torch import nn
@@ -11,6 +13,7 @@ from venngram.maps.schema import from_document  # noqa: E402
 from venngram.maps.view import MappedView  # noqa: E402
 from venngram.ops import check_ops  # noqa: E402
 from venngram.patches import tensor_sha256, write_weight_patch  # noqa: E402
+from venngram.treatment import Visit  # noqa: E402
 
 from interpretune.testing.venngram_books import treatment_book
 from interpretune.analysis.backends.capabilities import PositionScope  # noqa: E402
@@ -102,11 +105,11 @@ def _treatment(weights, operands=None, sets=None):
         "neurons": {"component": "mlp.out", "layers": [1], "leaf": "weight", "units": [2, 7]},
     }
     doc = {
-        "schema_version": 3,
+        "schema_version": 4,
         "name": "edit",
         "model": {"id": "tiny", "revision": "r1"},
         "book": {
-            "schema_version": 13,
+            "schema_version": 14,
             "name": "tiny",
             "portability": "checkpoint",
             "applies_to": {"models": [{"id": "tiny", "revision": "r1"}]},
@@ -373,7 +376,7 @@ def _stage_doc(ops, tokens="all", site="mlp.out.hook_in"):
         "name": "neurons",
         "model": {"id": "tiny", "revision": "r1"},
         "book": {
-            "schema_version": 13,
+            "schema_version": 14,
             "name": "tiny",
             "portability": "checkpoint",
             "applies_to": {"models": [{"id": "tiny", "revision": "r1"}]},
@@ -455,6 +458,17 @@ def test_a_token_scoped_or_other_site_treatment_has_no_weight_form(model, tokens
     ops = [{"op": "scale", "target": {"set": "units"}, "value": {"dose": 0.0}}]
     with pytest.raises(ValueError, match=match):
         weight_form(model, _stage_treatment(ops, tokens=tokens, site=site), view=_view(model))
+
+
+def test_a_stage_bound_to_one_pass_has_no_weight_form(model):
+    from interpretune.tuning.weights import weight_form, weight_form_site_widths
+
+    treatment = _stage_treatment([{"op": "scale", "target": {"set": "units"}, "value": {"dose": 2.0}}])
+    (stage,) = treatment.stages
+    bound = replace(treatment, stages=(replace(stage, visit=Visit(layers=(0, 1), passes=2)),))
+    for translate in (weight_form, weight_form_site_widths):
+        with pytest.raises(ValueError, match="pass 2 of layers .* a weight is the same at every pass"):
+            translate(model, bound, view=_view(model))
 
 
 DOWN = "component:mlp.out & layers:1 & leaf:weight"

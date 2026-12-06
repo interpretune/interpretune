@@ -17,7 +17,7 @@ TREATMENT = {
     "name": "dose-the-units",
     "model": {"id": "m", "revision": "r1"},
     "book": {
-        "schema_version": 13,
+        "schema_version": 14,
         "name": "units",
         "portability": "checkpoint",
         "applies_to": {"models": [{"id": "m", "revision": "r1"}]},
@@ -55,6 +55,12 @@ def test_a_unit_outside_the_supplied_width_and_a_missing_width_refuse_by_name():
         treatment_interventions(_treatment(), site_widths={"mlp.out.hook_in": 1024})
     with pytest.raises(MisconfigurationException, match="no width was supplied for this site"):
         treatment_interventions(_treatment(), site_widths={})
+
+
+def test_a_stage_bound_to_one_pass_is_refused_rather_than_applied_at_every_pass():
+    bound = {**TREATMENT, "stages": [{**TREATMENT["stages"][0], "visit": {"layers": [2, 15], "passes": 2}}]}
+    with pytest.raises(MisconfigurationException, match=r"pass 2 of layers \[2, 15\] alone .*writes at every pass"):
+        treatment_interventions(_treatment(bound), site_widths={"mlp.out.hook_in": 8192})
 
 
 def test_a_unit_replace_changes_only_the_named_units_and_positions():
@@ -224,7 +230,7 @@ GRADIENT_TREATMENT = {
     **TREATMENT,
     "book": {
         **TREATMENT["book"],
-        "schema_version": 13,
+        "schema_version": 14,
         "sets": {"grads": {"point": "mlp.out.hook_in", "layers": [2], "units": [7], "of": "grad"}, **ANSWER},
     },
     "readout": ANSWER_READOUT,
@@ -340,7 +346,7 @@ def _book_with_tables(value, *, tables=True, sets=None, site="mlp.out.hook_in"):
         "rows": [{"layer": 12, "unit": u, "dose": d, "score": -d} for u, d in ((1, 1.5), (2, -0.5), (4, 9.0))],
     }
     book = {
-        "schema_version": 13,
+        "schema_version": 14,
         "name": "book-tables",
         "portability": "checkpoint",
         "applies_to": {"models": [model]},

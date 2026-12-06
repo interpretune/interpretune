@@ -1175,6 +1175,11 @@ def _weight_form_by_layer(treatment: Any) -> dict[int, _LayerForm]:
     # (project), so it applies to the edited weight and bias alike: (I - f P) (W diag(s)) x + (I - f P) (W a + b).
     forms: dict[int, _LayerForm] = {}
     for i, stage in enumerate(treatment.stages):
+        if stage.visit is not None:
+            raise ValueError(
+                f"stage {i} ({stage.site}) has no exact weight form: it applies at pass {stage.visit.passes} of layers "
+                f"{list(stage.visit.layers)} alone (`visit`), and a weight is the same at every pass"
+            )
         at_out = stage.site == WEIGHT_FORM_OUT_SITE or stage.site.endswith(f".{WEIGHT_FORM_OUT_SITE}")
         if stage.tokens.kind != "all" or not (stage.site == WEIGHT_FORM_SITE or at_out):
             raise ValueError(
