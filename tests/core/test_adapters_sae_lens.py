@@ -152,9 +152,6 @@ class TestClassSAELens:
     @pytest.mark.parametrize("session_fixture", **core_l_bridge_run_w_pytest_cfg)
     def test_run_with_saes_with_cache_fwd_bwd(self, request, session_fixture):
         sl_test_module, _ = request.getfixturevalue(session_fixture)
-        assert sl_test_module.model.unembed.b_U.requires_grad, (
-            "Previous fixture may have polluted this test, requires_grad should be True"
-        )
         filter_sae_acts = lambda name: "hook_sae_acts_post" in name
         cache_dict = {"fwd": {}, "bwd": {}}
         # TODO: maybe add a metric to extend test/make it more realistic
@@ -171,8 +168,7 @@ class TestClassSAELens:
                 # fill fwd/bwd cache, hooks then removed on cm exit
                 out = sl_test_module.model(TestClassSAELens.prompt)
 
-                # Verify gradients are enabled before backward pass
-                # assert out.requires_grad, "Output tensor does not have requires_grad=True"
+                assert out.requires_grad, "The model output must retain the graph for the SAE backward hooks"
                 out[0, -1, 42].backward()
 
         cache_dict = {k: ActivationCache(cache_dict[k], sl_test_module.model) for k in cache_dict.keys()}
@@ -830,7 +826,7 @@ class TestBridgeTranscoderSupport:
                     "name": "steer-a-feature",
                     "model": {"id": "m", "revision": "r1"},
                     "book": {
-                        "schema_version": 13,
+                        "schema_version": 14,
                         "name": "features",
                         "portability": "checkpoint",
                         "applies_to": {"models": [{"id": "m", "revision": "r1"}]},

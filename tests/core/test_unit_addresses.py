@@ -175,7 +175,7 @@ def test_a_book_entry_gives_a_configured_splice_its_site_and_units(tmp_path):
     import yaml
     from transformers import GPT2Config, GPT2LMHeadModel
 
-    book = {"schema_version": 13, "name": "units", "sets": {"steer": "point:mlp.out.hook_in & layers:0 & units:[1, 6]"}}
+    book = {"schema_version": 14, "name": "units", "sets": {"steer": "point:mlp.out.hook_in & layers:0 & units:[1, 6]"}}
     path = tmp_path / "units.yaml"
     path.write_text(yaml.safe_dump(book), encoding="utf-8")
     root = nn.Module()

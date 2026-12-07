@@ -193,7 +193,7 @@ def test_charts_travel_in_an_address_book(block):
         "periodic": {1: 2 * math.pi},
         "params": {"origin": [0.0, 0.0], "axes": [[1.0, 0.0], [0.0, 1.0]]},
     }
-    doc = {"schema_version": 13, "sets": {"hued": "features:block & units:[0]"}, "charts": {"hue": payload}}
+    doc = {"schema_version": 14, "sets": {"hued": "features:block & units:[0]"}, "charts": {"hue": payload}}
     book = _venngram("book").AddressBook.from_mapping(doc)
     (chart,) = charts_from_book(book)
     catalog = LatentCatalog([model], frames=[frame], charts=[chart])

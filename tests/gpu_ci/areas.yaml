@@ -136,6 +136,8 @@ ignore:
   # benchmarks run in no pipeline phase; the warm manifest is read only by the hosted matrix
   - tests/benchmarks/**
   - tests/hf_warm_manifest.yaml
+  # Random-weight Ouro execution-site coverage uses the hosted CPU matrix.
+  - tests/core/test_transformer_lens_pass_sites.py
   # read only by the CPU neuronpedia dashboard tests
   - tests/fixtures/neuronpedia_dashboard_phase4/**
   - tests/*.md

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Mapping, Sequence
+from collections import defaultdict
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, Callable, cast
 
 import torch
@@ -17,6 +18,7 @@ from interpretune.analysis.backends import (
     InterventionSupport,
     LatentModelSupport,
     InterventionDict,
+    InterventionSpec,
     InterventionValue,
     Readout,
     apply_intervention,
@@ -193,16 +195,105 @@ def _normalize_hooks(
     return resolved
 
 
-def _refuse_execution_sites(interventions: Any) -> None:
-    """Refuse an execution-site address (one call of a module that runs several times in a forward): a
-    TransformerLens hook fires on every call of its hook point, so this backend does not declare ``passes``."""
+def _has_execution_sites(addresses: Iterable[str]) -> bool:
     from interpretune.analysis.venngram.sites import names_execution_site
 
-    if keys := [key for key in interventions if isinstance(key, str) and names_execution_site(key)]:
+    return any(isinstance(address, str) and names_execution_site(address) for address in addresses)
+
+
+def _ouro_block_hook(model: Any, address: str, site: Any) -> str:
+    """Resolve a whole block input or output to the same module's live Bridge hook."""
+    block_path, _ = model.real_components["blocks"]
+    parent, _, layer = site.module.rpartition(".")
+    match site.hook, tuple(site.path):
+        case "input", (0,):
+            suffix = "hook_in"
+        case "output", ():
+            suffix = "hook_out"
+        case _:
+            suffix = None
+    if parent != block_path or not layer.isdecimal() or int(layer) >= len(model.blocks) or suffix is None:
         raise ValueError(
-            f"execution-site addresses {keys} bind one call of a module that runs several times in a forward; a "
-            "TransformerLens hook fires on every call, so this backend does not declare `passes` (nnsight's does)"
+            f"execution-site address {address!r} selects {site.module} {site.hook} at {site.path}. "
+            "The Ouro bridge supports whole block inputs and outputs."
         )
+    block = model.blocks[int(layer)]
+    hook_name = f"blocks.{layer}.{suffix}"
+    if model.original_model.get_submodule(site.module) is not block or model.hook_dict.get(hook_name) is not getattr(
+        block, suffix
+    ):
+        raise ValueError(f"execution-site address {address!r} has no matching Ouro hook at {hook_name}")
+    return hook_name
+
+
+def _ouro_execution_hooks(
+    model: Any, addresses: Iterable[str], latent_model_handles: list[Any] | None
+) -> tuple[dict[str, list[str]], dict[str, tuple[str, int]]]:
+    """Bind each execution site to the Bridge hook wrapping its Ouro block and its zero-based occurrence."""
+    from interpretune.analysis.points import component_map_for
+    from interpretune.analysis.venngram.sites import names_execution_site, resolve_execution_sites
+
+    addresses = list(addresses)
+    architecture = _hf_architecture(model)
+    if architecture != "OuroForCausalLM":
+        raise ValueError(
+            f"TransformerLens execution-site addresses {addresses} require an Ouro bridge, got {architecture}"
+        )
+    if hook_names := [address for address in addresses if not names_execution_site(address)]:
+        raise ValueError(f"cannot mix execution-site addresses with hook names {hook_names}")
+    if latent_model_handles:
+        raise ValueError(f"TransformerLens execution-site addresses {addresses} do not support attached latent models")
+
+    original = model.original_model
+    if original.training and original.is_gradient_checkpointing:
+        raise ValueError(f"Ouro execution-site addresses {addresses} require gradient checkpointing to be disabled")
+    try:
+        component_map = component_map_for(architecture)
+    except KeyError as error:
+        raise ValueError(f"execution-site addresses {addresses} require an Ouro component map") from error
+    expanded: dict[str, list[str]] = {}
+    visits: dict[str, tuple[str, int]] = {}
+    for address in addresses:
+        expanded[address] = []
+        for site in resolve_execution_sites(address, component_map):
+            hook_name = _ouro_block_hook(model, address, site)
+            key = f"{hook_name}[{site.call_index}]"
+            visits[key] = (hook_name, site.call_index)
+            expanded[address].append(key)
+    return expanded, visits
+
+
+@contextlib.contextmanager
+def _execution_hooks(
+    model: Any,
+    callbacks: Mapping[str, Callable[..., torch.Tensor]],
+    visits: Mapping[str, tuple[str, int]],
+) -> Iterator[None]:
+    """Bind fresh counters for one forward, and check that every selected visit ran."""
+    by_hook: dict[str, dict[int, str]] = defaultdict(dict)
+    for key in callbacks:
+        name, index = visits[key]
+        by_hook[name][index] = key
+    reached: set[str] = set()
+
+    def make_hook(sites: Mapping[int, str]) -> Callable[..., torch.Tensor]:
+        count = 0
+
+        def at_visit(activation: torch.Tensor, hook: Any) -> torch.Tensor:
+            nonlocal count
+            key = sites.get(count)
+            count += 1
+            if key is None:
+                return activation
+            reached.add(key)
+            return callbacks[key](activation, hook)
+
+        return at_visit
+
+    with model.hooks(fwd_hooks=[(name, make_hook(sites)) for name, sites in by_hook.items()]):
+        yield
+    if missing := sorted(set(callbacks) - reached):
+        raise ValueError(f"the Ouro forward did not reach the selected hook visits {missing}")
 
 
 def _build_available_hook_map(model: Any, latent_model_handles: list[Any] | None = None) -> dict[str, str]:
@@ -239,6 +330,7 @@ def _tl_backward(
     capture: Sequence[str],
     reads: Mapping[str, str],
     activations_at: Sequence[str] = (),
+    visits: Mapping[str, tuple[str, int]] | None = None,
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor, dict[str, torch.Tensor]]:
     """One forward and backward pass applying ``specs`` to the gradient at each named site, returning the gradients
     at ``capture`` (each after any edit at its own site), the readout's value, and the activation at each site in
@@ -274,7 +366,9 @@ def _tl_backward(
         def hook(activation: torch.Tensor, hook: Any) -> torch.Tensor:
             if name in activations_at:
                 activations[name] = activation.detach().clone()
-            activation = track_gradient(activation)
+            # Two adjacent sites can otherwise share a tensor, whose hooks run in registration order.
+            # Each execution visit needs its own graph edge so edits propagate in backward order.
+            activation = track_gradient(activation if visits is None else activation.clone())
             activation.register_hook(on_grad)
             return activation
 
@@ -286,16 +380,23 @@ def _tl_backward(
 
         return keep
 
-    names = list(dict.fromkeys([*specs.keys(), *capture, *activations_at]))
-    fwd_hooks = _normalize_hooks(
-        model,
-        [*((name, make_hook(name)) for name in names), *((name, make_keep(name)) for name in reads)],
-        latent_model_handles,
-    )
+    names = dict.fromkeys([*specs, *capture, *activations_at])
+    callbacks = {name: make_hook(name) for name in names}
+    if visits is None:
+        fwd_hooks = _normalize_hooks(
+            model, [*callbacks.items(), *((name, make_keep(name)) for name in reads)], latent_model_handles
+        )
+        hook_context = model.hooks(fwd_hooks=fwd_hooks)
+        forward_context: contextlib.AbstractContextManager = contextlib.nullcontext()
+    else:
+        hook_context = contextlib.nullcontext()
+        # The visit counters belong to the forward only. Recomputed activations in backward must not use them.
+        forward_context = _execution_hooks(model, callbacks, visits)
     with torch.set_grad_enabled(True):
         with model.saes(saes=latent_model_handles) if latent_model_handles else contextlib.nullcontext():
-            with model.hooks(fwd_hooks=fwd_hooks):
-                logits = model(**batch)
+            with hook_context:
+                with forward_context:
+                    logits = model(**batch)
                 state["last_pos"] = int(logits.shape[1] - 1)
                 if unread := sorted(set(reads) - set(kept)):
                     raise ValueError(f"the readout reads {unread}, which this forward pass did not produce")
@@ -392,8 +493,11 @@ class TLModelBackend:
         """Every op and both hook scopes on every target, on values and gradients: a TL hook receives the whole
         activation (or, as a backward hook, the whole gradient), so restricting an edit to the final token and
         editing every position are equally expressible, every op sees the current tensor, and an attached latent
-        model's features are reached at its sub-hook."""
-        return InterventionSupport.every(of=frozenset(FLOWS))
+        model's features are reached at its sub-hook.
+
+        An Ouro execution map can select an individual block visit.
+        """
+        return InterventionSupport.every(of=frozenset(FLOWS), passes=True)
 
     @property
     def latent_model_support(self) -> LatentModelSupport:
@@ -601,9 +705,12 @@ class TLModelBackend:
 
         1. **Baseline**: ``run_with_cache`` to capture pre-intervention logits.
         2. **Intervention**: ``run_with_hooks`` with forward hooks built from *interventions*.
+
+        Ouro execution-site addresses instead measure and edit the selected hook visits on each pass.
         """
         refuse_prefix_cache(batch, "TransformerLens bridge")
-        _refuse_execution_sites(interventions)
+        if _has_execution_sites(interventions):
+            return self._forward_at_visits(model, batch, interventions, latent_model_handles)
         if isinstance(interventions, InterventionDict):
             expanded_matches = {hook_name: [hook_name] for hook_name in interventions.keys()}
             hook_names = list(interventions.keys())
@@ -659,6 +766,40 @@ class TLModelBackend:
             post_logits = model.run_with_hooks(**batch, fwd_hooks=fwd_hooks)
         return pre_logits, post_logits
 
+    def _forward_at_visits(
+        self,
+        model: Any,
+        batch: dict[str, Any],
+        interventions: Mapping[str, InterventionValue],
+        latent_model_handles: list[Any] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        expanded, visits = _ouro_execution_hooks(model, interventions, latent_model_handles)
+        shapes: dict[str, tuple[int, ...]] = {}
+
+        def measure(key: str) -> Callable[..., torch.Tensor]:
+            def collect(value: torch.Tensor, hook: Any) -> torch.Tensor:
+                shapes[key] = get_intervention_target_shape(value)
+                return value
+
+            return collect
+
+        with _execution_hooks(model, {key: measure(key) for key in visits}, visits):
+            pre_logits = model(**batch)
+        resolved = build_intervention_dict(dict(interventions), expanded, shapes)
+        last_pos = int(pre_logits.shape[1] - 1)
+
+        def edit(specs: Sequence[InterventionSpec]) -> Callable[..., torch.Tensor]:
+            def apply(value: torch.Tensor, hook: Any) -> torch.Tensor:
+                for spec in specs:
+                    value = apply_intervention(value, spec, last_pos=last_pos)
+                return value
+
+            return apply
+
+        with _execution_hooks(model, {key: edit(specs) for key, specs in resolved.items()}, visits):
+            post_logits = model(**batch)
+        return pre_logits, post_logits
+
     def bwd_w_intervention(
         self,
         model: Any,
@@ -677,11 +818,14 @@ class TLModelBackend:
         keep the activations a readout reads (see ``_tl_backward`` for why the gradient is not edited in a
         TransformerLens backward hook). With ``capture_activations`` the baseline pass also keeps the activation at each
         captured site. With no interventions only the baseline pass runs, and the edited gradients are the baseline
-        ones.
+        ones. An Ouro execution-site address selects one visit and can be used for an edit or a capture.
         """
         refuse_prefix_cache(batch, "TransformerLens bridge")
-        _refuse_execution_sites(interventions)
         readout = as_readout(readout)
+        if _has_execution_sites([*interventions, *(capture or ())]):
+            return self._backward_at_visits(
+                model, batch, interventions, readout, capture, latent_model_handles, capture_activations
+            )
         available = _build_available_hook_map(model, latent_model_handles=latent_model_handles)
         if isinstance(interventions, InterventionDict):
             expanded = {hook_name: [hook_name] for hook_name in interventions.keys()}
@@ -723,3 +867,44 @@ class TLModelBackend:
         if not capture_activations:
             return pre, post, value
         return pre, post, value, {spelled.get(name, name): activations[name] for name in captured_names}
+
+    def _backward_at_visits(
+        self,
+        model: Any,
+        batch: dict[str, Any],
+        interventions: Mapping[str, InterventionValue],
+        readout: Readout,
+        capture: Sequence[str] | None,
+        latent_model_handles: list[Any] | None,
+        capture_activations: bool,
+    ) -> GradientResult | GradientActivationResult:
+        names = tuple(interventions if capture is None else capture)
+        expanded, visits = _ouro_execution_hooks(model, dict.fromkeys([*interventions, *names]), latent_model_handles)
+        if multi := {name: len(keys) for name, keys in expanded.items() if len(keys) != 1}:
+            raise ValueError(f"gradient execution-site addresses must each select one visit, got {multi}")
+        if readout.sites:
+            raise ValueError(f"an execution-site gradient readout must read logits, got hook names {readout.sites}")
+        keys = {name: expanded[name][0] for name in names}
+        baseline, score, activations = _tl_backward(
+            model,
+            batch,
+            readout,
+            None,
+            {},
+            tuple(visits),
+            {},
+            activations_at=tuple(keys.values()) if capture_activations else (),
+            visits=visits,
+        )
+        matches = {name: expanded[name] for name in interventions}
+        shapes = {key: get_intervention_target_shape(grad) for key, grad in baseline.items()}
+        edits = build_intervention_dict(dict(interventions), matches, shapes)
+        if edits:
+            edited, _, _ = _tl_backward(model, batch, readout, None, edits, tuple(keys.values()), {}, visits=visits)
+        else:
+            edited = baseline
+        pre = {name: baseline[key] for name, key in keys.items()}
+        post = {name: edited[key] for name, key in keys.items()}
+        if capture_activations:
+            return pre, post, score, {name: activations[key] for name, key in keys.items()}
+        return pre, post, score

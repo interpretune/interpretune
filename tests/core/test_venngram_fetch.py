@@ -14,7 +14,7 @@ TREATMENT = {
     "name": "dose-the-units",
     "model": {"id": "m", "revision": "r1"},
     "book": {
-        "schema_version": 13,
+        "schema_version": 14,
         "name": "units",
         "portability": "checkpoint",
         "applies_to": {"models": [{"id": "m", "revision": "r1"}]},
@@ -70,7 +70,7 @@ def test_a_non_treatment_document_and_a_bare_number_refuse(tmp_path):
     (root / "book.yaml").write_text(
         yaml.safe_dump(
             {
-                "schema_version": 13,
+                "schema_version": 14,
                 "name": "b",
                 "portability": "checkpoint",
                 "applies_to": {"models": [{"id": "m", "revision": "r1"}]},
@@ -88,7 +88,7 @@ def test_a_non_treatment_document_and_a_bare_number_refuse(tmp_path):
 
 class TestBookTreatments:
     BOOK = {
-        "schema_version": 13,
+        "schema_version": 14,
         "name": "units",
         "portability": "checkpoint",
         "applies_to": {"models": [{"id": "m", "revision": "r1"}]},
