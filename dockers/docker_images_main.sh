@@ -56,10 +56,13 @@ build_eval(){
 	export latest_pt="base-cu${iv["cuda"]}-py${iv["python"]}-pt${iv["pytorch"]}"
 	export latest_azpl="py${iv["python"]}-pt${iv["pytorch"]}-azpl-init"
 	maybe_build iv "${latest_pt}" "${latest_azpl}"
-	# the AMD agent's images: the same Python and PyTorch, with PyTorch's own ROCm wheel (dockers/base-rocm)
-	declare -A rv=(["rocm"]="10.0" ["python"]="${iv["python"]}" ["pytorch"]="${iv["pytorch"]}" ["channel"]="${iv["channel"]}")
-	export latest_rocm_pt="base-rocm${rv["rocm"]}-py${rv["python"]}-pt${rv["pytorch"]}"
-	export latest_rocm_azpl="py${rv["python"]}-pt${rv["pytorch"]}-rocm${rv["rocm"]}-azpl-init"
+	# the AMD agent's images: the same Python and PyTorch, with PyTorch's own ROCm wheel (dockers/base-rocm). ["sdk"]
+	# replaces the wheel's ROCm SDK (10.0) with 10.1.0, whose hipBLASLt bounds the transpose load that over-reads on
+	# gfx1201 (#1001); set it to "" once a stable torch is built against ROCm 10.1 or later.
+	declare -A rv=(["rocm"]="10.0" ["sdk"]="10.1.0" ["python"]="${iv["python"]}" ["pytorch"]="${iv["pytorch"]}" ["channel"]="${iv["channel"]}")
+	rocm_tag="rocm${rv["rocm"]}${rv["sdk"]:+-sdk${rv["sdk"]}}"
+	export latest_rocm_pt="base-${rocm_tag}-py${rv["python"]}-pt${rv["pytorch"]}"
+	export latest_rocm_azpl="py${rv["python"]}-pt${rv["pytorch"]}-${rocm_tag}-azpl-init"
 	if [[ $build_new -ne 0 && $build_rocm -ne 0 ]]; then
 		echo "Building ROCm images base: ${latest_rocm_pt} and azpl-init: ${latest_rocm_azpl}" >> $docker_build_log
 		build_rocm_version rv "${latest_rocm_pt}" "${latest_rocm_azpl}"

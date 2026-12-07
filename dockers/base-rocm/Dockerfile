@@ -31,6 +31,12 @@ ARG PYTORCH_VERSION=2.15.0
 # "" for a released torch; "test" for a release candidate, whose wheels are published only on that index (the same
 # argument dockers/base-cuda takes).
 ARG TORCH_CHANNEL=""
+# "" keeps the ROCm SDK wheels the torch wheel requires (rocm 10.0.* for torch 2.15). A version such as 10.1.0 replaces
+# them in place with that SDK release, from PyTorch's own rocm<major.minor> index (#1001): torch 2.15.0+rocm10.0 loads
+# its HIP runtime and math libraries from the SDK wheels by a path relative to itself, so replacing the wheels in the
+# same site-packages is what changes the libraries it loads. A measured pairing, not a supported install: torch still
+# declares rocm 10.0.*, so the SDK distributions join torch in torch-excludes.txt and no later resolve moves them back.
+ARG ROCM_SDK_VERSION=""
 ARG MKL_THREADING_LAYER=GNU
 
 SHELL ["/bin/bash", "-c"]
@@ -86,6 +92,8 @@ ENV PYTHONPATH=/usr/lib/python${PYTHON_VERSION}/site-packages
 #     beside its own libamd_smi but does not put it on sys.path, so the .pth does.
 #   - torch-excludes.txt keeps the image's ROCm torch from being replaced by the lock's PyPI (CUDA) wheel when the
 #     pipeline installs requirements/ci/requirements.txt (.azure-pipelines/scripts/gpu_job_container.sh install).
+#   - With ROCM_SDK_VERSION set, every installed rocm and rocm-sdk-* distribution is reinstalled at that version (the
+#     device-all and libraries extras, as torch's own requirement names them) and listed in torch-excludes.txt too.
 #   - umask and chmod let userns-remapped rootless Docker users update the venv, as in dockers/base-cuda.
 RUN \
     umask 000 && \
@@ -96,8 +104,16 @@ RUN \
     site=$(python -c "import sysconfig; print(sysconfig.get_paths()['purelib'])") && \
     test -f "${site}/_rocm_sdk_core/share/amd_smi/amdsmi/__init__.py" && \
     echo "${site}/_rocm_sdk_core/share/amd_smi" > "${site}/rocm_amdsmi.pth" && \
-    python -c "import amdsmi; print('amdsmi', amdsmi.__file__)" && \
     echo "torch" > /tmp/venvs/it_dev/torch-excludes.txt && \
+    if [[ -n "${ROCM_SDK_VERSION}" ]]; then \
+        uv pip install --reinstall "rocm[device-all,libraries]==${ROCM_SDK_VERSION}" \
+            --excludes /tmp/venvs/it_dev/torch-excludes.txt \
+            --index-url "https://download.pytorch.org/whl/rocm${ROCM_SDK_VERSION%.*}" && \
+        uv pip freeze | sed -n 's/^\(rocm[a-z0-9-]*\)==.*/\1/p' >> /tmp/venvs/it_dev/torch-excludes.txt && \
+        stale=$(uv pip freeze | grep -E '^rocm[a-z0-9-]*==' | grep -v "==${ROCM_SDK_VERSION}$" || true) && \
+        if [[ -n "${stale}" ]]; then echo "ROCm SDK wheels not at ${ROCM_SDK_VERSION}: ${stale}" >&2; exit 1; fi; \
+    fi && \
+    python -c "import amdsmi; print('amdsmi', amdsmi.__file__)" && \
     rm -rf requirements/ /root/.cache && \
     chmod -R 777 /tmp/venvs/it_dev && \
     chmod 644 /tmp/venvs/it_dev/torch-excludes.txt
@@ -106,7 +122,9 @@ ENV VIRTUAL_ENV=/tmp/venvs/it_dev
 ENV PATH="${VIRTUAL_ENV}/bin:$PATH"
 
 # Backend truth is torch.version.hip, not the device API (the HIP build keeps torch.cuda): a CUDA wheel slipping in
-# fails the build here rather than a test run on the AMD agent. No device is needed for this check.
+# fails the build here rather than a test run on the AMD agent. The HIP runtime and hipBLASLt torch maps must also come
+# from this venv's SDK wheels, at ROCM_SDK_VERSION when it is set: an SDK installed beside torch rather than under it
+# would leave torch loading the libraries it was built with. No device is needed for either check.
 RUN \
     set -x && \
     . /tmp/venvs/it_dev/bin/activate && \
@@ -115,4 +133,11 @@ RUN \
     python -c "import sys; ver = sys.version_info; assert f'{ver.major}.{ver.minor}' == '$PYTHON_VERSION', ver" && \
     python -c "import torch; v = torch.__version__; assert v.startswith('$PYTORCH_VERSION'), v; \
 assert torch.version.hip and torch.version.cuda is None, (torch.version.hip, torch.version.cuda); \
-print('torch', v, 'hip', torch.version.hip, 'git', torch.version.git_version)"
+print('torch', v, 'hip', torch.version.hip, 'git', torch.version.git_version)" && \
+    ROCM_SDK_VERSION="${ROCM_SDK_VERSION}" python -c "import importlib.metadata as md, os, sysconfig, torch; \
+site = sysconfig.get_paths()['purelib']; torch.zeros(4) @ torch.ones(4); \
+libs = sorted({l.split()[-1] for l in open('/proc/self/maps') if 'libamdhip64' in l or 'libhipblaslt' in l}); \
+print('ROCm libraries mapped:', libs); assert libs and all(lib.startswith(site) for lib in libs), libs; \
+sdk = os.environ['ROCM_SDK_VERSION']; \
+vers = {d.metadata['Name']: d.version for d in md.distributions() if d.metadata['Name'].startswith('rocm')}; \
+print('ROCm SDK distributions:', vers); assert not sdk or all(v == sdk for v in vers.values()), vers"
