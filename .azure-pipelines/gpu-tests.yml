@@ -130,8 +130,8 @@ parameters:
   - name: images
     type: object
     default:
-      nvidia: "speediedan/interpretune:py3.13-pt2.15.0-azpl-init@sha256:fda1c1cd8373da860e38d9aaea5bd1a096dbc1ed886043a3c8054d2b0c7bd7e8"
-      amd: "speediedan/interpretune:py3.13-pt2.15.0-rocm10.0-sdk10.1.0-azpl-init@sha256:11907e9ec40c6dc841e44e9354371820b6c9557ab97fe6c7d1c0bf014e25cec0"
+      nvidia: "speediedan/interpretune:py3.13-pt2.16.0-azpl-init@sha256:a5ef9e7fa56eaa1820ea3d3793c02db7db4fe055a549533cd5cfc046f0f2015e"
+      amd: "speediedan/interpretune:py3.13-pt2.16.0-rocm10.1-azpl-init@sha256:163ef34ef87bfd62093b93564c048ac6f2df354a7b6179a2d6d49ee58c9bc98c"
 
 # The any-vendor GPU job template shared with finetuning-scheduler, pinned to a gpu-epsilon tag (move it with
 # requirements/ci/gpu_epsilon.txt). templates/it-gpu-job.yml passes interpretune's settings to it.
