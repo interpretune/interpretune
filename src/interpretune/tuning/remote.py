@@ -286,13 +286,14 @@ def run_remote_chunk(
     optimizer: str = "AdamW",
     optimizer_kwargs: Mapping[str, Any] | None = None,
     train_roles: Sequence[str] | None = None,
+    activation_device: Callable[[Any], torch.device] | None = None,
     remote: bool | str = True,
     backend: Any = None,
 ) -> tuple[RemoteChunkState, list[float]]:
     """Run one bounded chunk of a remote tuning run, and return the next state and the chunk's losses.
 
     Everything trainable is built inside the session, as nnsight's remote training pattern requires: each role's
-    tensor (from ``state``, on the device of the model's first parameter-holding module), the optimizer (its state
+    tensor (from ``state``, on the activation or model parameter device), the optimizer (its state
     restored from ``state``), and the loop. One ``model.trace`` per batch applies the roles (``apply_roles``), computes
     ``loss_fn(model, batch)`` and backpropagates; the optimizer steps after it. Only plain tensors come back.
 
@@ -305,6 +306,9 @@ def run_remote_chunk(
         optimizer: A ``torch.optim`` class name.
         optimizer_kwargs: Its keyword arguments.
         train_roles: The roles this chunk trains (the phase); the rest keep their values. Defaults to every role.
+        activation_device: Read the edit site's activation device in a setup trace on the first batch. Use this
+            on NDIF deployments whose runner holds a meta model. Every role in the chunk uses this device.
+            Omit it to use the device of the model's first parameter.
         remote: Passed to ``model.session``: ``True`` for NDIF, ``"local"`` to simulate its serialization, ``False``
             to run in process.
         backend: An nnsight session backend to use instead of the one ``remote`` selects.
@@ -315,6 +319,8 @@ def run_remote_chunk(
     """
     import nnsight
 
+    if activation_device is not None and not len(batches):
+        raise RemoteTuningRefusal("Activation-derived placement needs at least one batch.")
     roles = [role for role, _, _ in state.identity.layout]
     training = set(roles if train_roles is None else train_roles)
     unknown = sorted(training - set(roles))
@@ -326,8 +332,15 @@ def run_remote_chunk(
     initial = {role: state.params[role].detach().clone() for role in roles}
     opt_state, kwargs, rng_state = state.optimizer_state, dict(optimizer_kwargs or {}), state.rng_state
 
+    # Keep statements before nested traces on their original lines when nnsight 0.8 unparses the session body.
     with model.session(backend=backend, remote=remote):
-        device = next(model.parameters()).device
+        if activation_device is None:
+            device = next(model.parameters()).device
+        else:
+            with model.trace(batches[0]):
+                device = activation_device(model)
+        if device.type == "meta":
+            raise ValueError("Remote tuning needs a real device. Supply activation_device to read the edit site.")
         params = {role: torch.nn.Parameter(initial[role].to(device), requires_grad=role in training) for role in roles}
         opt = opt_cls(list(params.values()), **kwargs)
         if opt_state:
