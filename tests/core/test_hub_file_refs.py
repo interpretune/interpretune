@@ -23,10 +23,11 @@ SCHEDULE_REF = "hub://speediedan/rte/ft_schedules/rte_ft.gpt2.yaml"
 def rte_cache(tmp_path, monkeypatch) -> Path:
     from tests.rte_component import rte_component_source, rte_entrypoint_src
 
-    entrypoint = rte_entrypoint_src()  # from the warmed default cache, before it is swapped out
+    # both from the warmed default cache, before it is swapped out
+    entrypoint, source = rte_entrypoint_src(), rte_component_source()
     cache = tmp_path / "components"
     monkeypatch.setattr(components, "IT_COMPONENTS_HUB_CACHE", cache)
-    components.local_publish(rte_component_source(), "speediedan/rte", entrypoint_src=entrypoint, cache_dir=cache)
+    components.local_publish(source, "speediedan/rte", entrypoint_src=entrypoint, cache_dir=cache)
     return cache
 
 

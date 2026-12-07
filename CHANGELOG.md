@@ -552,6 +552,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/). 
 
 ### Fixed
 
+- The AMD GPU jobs set `ROCPROFILER_QUEUE_INTERPOSITION=0`, and the profiling documentation tells users of ROCm 10.1 to set it ([#1346](https://github.com/interpretune/interpretune/issues/1346)). With the ROCm 10.1 SDK, a run that uses the PyTorch profiler can hang, because of a fault in ROCm's `rocprofiler-sdk`.
+
 - The AMD GPU image (`dockers/base-rocm`) can replace the torch wheel's ROCm SDK with a later SDK release (`ROCM_SDK_VERSION`), and the main image build sets it to 10.1.0, whose hipBLASLt bounds the transpose load that read past a GEMM operand on gfx1201 and faulted bf16 workloads depending on allocation order. The image build checks that torch loads the replaced HIP runtime and hipBLASLt, and the SDK distributions join torch in the image's exclusion file so the CI install cannot move them back ([#1001](https://github.com/interpretune/interpretune/issues/1001))
 
 - Under the Lightning composition, a module's `device` is where Lightning placed it ([#1334](https://github.com/interpretune/interpretune/issues/1334)). The composed property read the device interpretune last recorded instead, so a module with a recorded device (a materialized custom-config load, or one the core runner placed) reported the CPU inside `setup()` and after the strategy moved it to a GPU, and code placing tensors on `self.device` mixed devices.
