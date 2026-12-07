@@ -554,6 +554,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/). 
 
 ### Fixed
 
+- Circuit-tracer attribution under placement `tp` gives one device's graphs on accelerators when `max_feature_nodes` is below a prompt's active features ([#1342](https://github.com/interpretune/interpretune/issues/1342)). Each rank ranked the features from its own rounding and the ranks attributed different ones in a shared backward pass, so graphs were wrong or the run stopped with "Failed to converge". Every rank now takes the first rank's ranking. An nnsight replacement model is also placed whole on the requested device, and a bare `cuda` is the rank's own accelerator under a distributed launcher. Graphs computed this way before should be recomputed.
+
+- `shard_latents` no longer holds every transcoder whole for the length of an attribution, unless the transcoders have a skip connection ([#1343](https://github.com/interpretune/interpretune/issues/1343)).
+
 - The AMD GPU jobs set `ROCPROFILER_QUEUE_INTERPOSITION=0`, and the profiling documentation tells users of ROCm 10.1 to set it ([#1346](https://github.com/interpretune/interpretune/issues/1346)). With the ROCm 10.1 SDK, a run that uses the PyTorch profiler can hang, because of a fault in ROCm's `rocprofiler-sdk`.
 
 - The AMD GPU image (`dockers/base-rocm`) can replace the torch wheel's ROCm SDK with a later SDK release (`ROCM_SDK_VERSION`), and the main image build sets it to 10.1.0, whose hipBLASLt bounds the transpose load that read past a GEMM operand on gfx1201 and faulted bf16 workloads depending on allocation order. The image build checks that torch loads the replaced HIP runtime and hipBLASLt, and the SDK distributions join torch in the image's exclusion file so the CI install cannot move them back ([#1001](https://github.com/interpretune/interpretune/issues/1001))

@@ -256,12 +256,13 @@ def toy_replacement_model_loading(seed: int = 670) -> Iterator[None]:
         yield
 
 
-def toy_circuit_tracer_session():
+def toy_circuit_tracer_session(max_feature_nodes: int | None = None):
     """An ``ITSession`` of the circuit-tracer composition over nnsight on the tiny Gemma 2, built through the
     public session assembly with a datamodule of a few prompts. Its model loads at ``it_init``, under
     :func:`toy_replacement_model_loading`.
 
-    ``tune_base`` registers the base model, which placement ``tp`` splits.
+    ``tune_base`` registers the base model, which placement ``tp`` splits. ``max_feature_nodes`` caps each graph's
+    features, below which circuit-tracer ranks the features to choose them.
     """
     from interpretune.config.datamodule import ITDataModuleConfig
     from interpretune.config.loading import load_session_cfg
@@ -283,6 +284,7 @@ def toy_circuit_tracer_session():
             "dtype": "float32",
             "max_n_logits": 3,
             "batch_size": 8,
+            "max_feature_nodes": max_feature_nodes,
             "verbose": False,
             "save_graphs": False,
         },

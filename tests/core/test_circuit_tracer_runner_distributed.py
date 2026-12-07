@@ -106,3 +106,55 @@ def test_attribution_under_a_placement_gives_the_one_process_store(
     assert [record["writes_outputs"] for record in records] == writers
     sharded = "--shard-latents" in extra or "--shard-size" in extra
     assert all(bool(record["sharded_transcoder_params"]) == sharded for record in records)
+    # sharded transcoders are gathered around the calls that read them, not held whole for the backward passes (#1343)
+    assert all(record["whole_transcoders_in_backward"] for record in records)
+    if sharded:
+        assert all(not any(record["whole_transcoders_in_backward"]) for record in records)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="gloo ranks under torch.distributed.run, on Linux only")
+@pytest.mark.skipif(not dist.is_available(), reason="torch.distributed is unavailable")
+@pytest.mark.skipif(not _FTS_AVAILABLE, reason="the tensor-parallel plan and the FSDP2 plan grammar are FTS's")
+def test_tp_ranks_attribute_the_features_one_rank_ranks(tmp_path):
+    """With fewer feature nodes than active features, circuit-tracer ranks features to choose them, and the ranks
+    share each backward pass, so they must choose alike even when their influences differ (#1342)."""
+    capped = ("--max-feature-nodes", "48")
+    (reference,) = _launch(tmp_path / "single", "--placement", "single", *capped)
+    assert all(len(f) == 48 for f in reference["rows"]["selected_features"])
+    assert all(len(f) > 48 for f in reference["rows"]["active_features"])
+    for record in _launch(tmp_path / "tp", "--placement", "tp", "--influence-noise", *capped, nproc=2):
+        assert_same_store(record["rows"], reference["rows"])
+
+
+@pytest.mark.parametrize(
+    ("env", "device", "want"),
+    [
+        ({"WORLD_SIZE": "2", "LOCAL_RANK": "1"}, "cuda", "cuda:1"),
+        ({"WORLD_SIZE": "2", "LOCAL_RANK": "1"}, "cuda:0", "cuda:0"),
+        ({"WORLD_SIZE": "2", "LOCAL_RANK": "1"}, "cpu", "cpu"),
+        ({"WORLD_SIZE": "1", "LOCAL_RANK": "0"}, "cuda", "cuda"),
+        ({}, "cuda", "cuda"),
+    ],
+)
+def test_a_bare_cuda_is_the_ranks_own_accelerator(monkeypatch, env, device, want):
+    from interpretune.adapters.circuit_tracer.adapter import _requested_device
+
+    for name in ("WORLD_SIZE", "LOCAL_RANK"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert _requested_device(device) == want
+
+
+def test_a_replacement_model_left_on_two_devices_is_moved_whole():
+    """Nnsight can load the base model on another device than the transcoders (#1342); the meta device stands in
+    for the second accelerator."""
+    from interpretune.adapters.circuit_tracer.adapter import _place_replacement_model
+    from tests.core.circuit_tracer_toy import tiny_gemma2_replacement_model
+
+    model = tiny_gemma2_replacement_model()
+    model._module.transcoders.to("meta")
+    assert {p.device.type for p in model._module.parameters()} == {"cpu", "meta"}
+    _place_replacement_model(model, "meta")
+    assert {t.device.type for t in [*model._module.parameters(), *model._module.buffers()]} == {"meta"}
+    assert model.attribution_device.type == "meta"

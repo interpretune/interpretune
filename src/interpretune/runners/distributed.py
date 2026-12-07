@@ -1976,8 +1976,11 @@ def gradient_sync_off(module: torch.nn.Module) -> Iterator[None]:
 
 
 @contextmanager
-def unsharded_units(module: Any) -> Iterator[None]:
+def unsharded_units(module: Any, leave: Sequence[torch.nn.Module] = ()) -> Iterator[None]:
     """Hold every FSDP2 unit of ``module`` unsharded for the enclosed block, then reshard it.
+
+    Units inside the modules ``leave`` names keep gathering and resharding around each call: for weights no backward
+    pass of the block reads, so that they are not all held whole at once.
 
     FSDP2 gathers a unit's parameters for each forward and each backward and frees them after, relying on its hooks to
     gather them again. A computation that runs several backward passes over one forward, from activations it captured
@@ -1988,7 +1991,9 @@ def unsharded_units(module: Any) -> Iterator[None]:
     """
     from torch.distributed.fsdp import FSDPModule
 
-    units = [u for u in module.modules() if isinstance(u, FSDPModule)] if isinstance(module, torch.nn.Module) else []
+    left = {id(m) for outer in leave for m in outer.modules()}
+    modules = module.modules() if isinstance(module, torch.nn.Module) else ()
+    units = [u for u in modules if isinstance(u, FSDPModule) and id(u) not in left]
     # FSDP2 exposes setters only. A unit reshards after forward when its param groups have a post-forward mesh, and
     # after backward when they say so; a unit without param groups (no parameters of its own) has nothing to restore.
     settings = []
