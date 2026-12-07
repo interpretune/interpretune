@@ -24,14 +24,14 @@ ARG OS_VER=22.04
 
 FROM ubuntu:${OS_VER}
 
-# Names the wheel index (rocm10.0 for torch 2.15, read from download.pytorch.org/whl).
-ARG ROCM_VERSION=10.0
+# Names the wheel index (rocm10.1 for torch 2.16, read from download.pytorch.org/whl).
+ARG ROCM_VERSION=10.1
 ARG PYTHON_VERSION=3.13
-ARG PYTORCH_VERSION=2.15.0
+ARG PYTORCH_VERSION=2.16.0
 # "" for a released torch; "test" for a release candidate, whose wheels are published only on that index (the same
 # argument dockers/base-cuda takes).
 ARG TORCH_CHANNEL=""
-# "" keeps the ROCm SDK wheels the torch wheel requires (rocm 10.0.* for torch 2.15). A version such as 10.1.0 replaces
+# "" keeps the ROCm SDK wheels the torch wheel requires (rocm 10.1.* for torch 2.16). A version such as 10.1.0 replaces
 # them in place with that SDK release, from PyTorch's own rocm<major.minor> index (#1001): torch 2.15.0+rocm10.0 loads
 # its HIP runtime and math libraries from the SDK wheels by a path relative to itself, so replacing the wheels in the
 # same site-packages is what changes the libraries it loads. A measured pairing, not a supported install: torch still

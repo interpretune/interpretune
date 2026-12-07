@@ -52,14 +52,13 @@ maybe_build(){
 build_eval(){
 	# latest PyTorch image supported by release
 	# see CUDA_ARCHES_FULL_VERSION for the full version of the pytorch-provided toolkit
-	declare -A iv=(["cuda"]="13.2.1" ["python"]="3.13" ["pytorch"]="2.15.0" ["cust_build"]="1" ["channel"]="")
+	declare -A iv=(["cuda"]="13.2.1" ["python"]="3.13" ["pytorch"]="2.16.0" ["cust_build"]="1" ["channel"]="test")
 	export latest_pt="base-cu${iv["cuda"]}-py${iv["python"]}-pt${iv["pytorch"]}"
 	export latest_azpl="py${iv["python"]}-pt${iv["pytorch"]}-azpl-init"
 	maybe_build iv "${latest_pt}" "${latest_azpl}"
-	# the AMD agent's images: the same Python and PyTorch, with PyTorch's own ROCm wheel (dockers/base-rocm). ["sdk"]
-	# replaces the wheel's ROCm SDK (10.0) with 10.1.0, whose hipBLASLt bounds the transpose load that over-reads on
-	# gfx1201 (#1001); set it to "" once a stable torch is built against ROCm 10.1 or later.
-	declare -A rv=(["rocm"]="10.0" ["sdk"]="10.1.0" ["python"]="${iv["python"]}" ["pytorch"]="${iv["pytorch"]}" ["channel"]="${iv["channel"]}")
+	# the AMD agent's images: the same Python and PyTorch, with PyTorch's own ROCm wheel (dockers/base-rocm). Its ROCm
+	# 10.1 SDK already has the hipBLASLt that bounds the transpose load (#1001), so ["sdk"] replaces nothing.
+	declare -A rv=(["rocm"]="10.1" ["sdk"]="" ["python"]="${iv["python"]}" ["pytorch"]="${iv["pytorch"]}" ["channel"]="${iv["channel"]}")
 	rocm_tag="rocm${rv["rocm"]}${rv["sdk"]:+-sdk${rv["sdk"]}}"
 	export latest_rocm_pt="base-${rocm_tag}-py${rv["python"]}-pt${rv["pytorch"]}"
 	export latest_rocm_azpl="py${rv["python"]}-pt${rv["pytorch"]}-${rocm_tag}-azpl-init"
