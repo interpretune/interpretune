@@ -370,7 +370,7 @@ class TLensGenerationConfig(CoreGenerationConfig):
     stop_at_eos: bool = True
     eos_token_id: int | None = None
     freq_penalty: float = 0.0
-    # None lets the adapter select the cache default for the installed dependency pair.
+    # None uses the default cached generation. Set False to use full-sequence forwards.
     use_past_kv_cache: bool | None = None
     prepend_bos: bool | None = None
     padding_side: Literal["left", "right"] | None = None

@@ -1120,7 +1120,7 @@ class TestTLModelBackendCapabilities:
         assert backend.supports(Capability.GRADIENTS) is True
 
     def test_intervention_record_declares_every_scope_and_mode(self, backend):
-        assert backend.intervention_support == InterventionSupport.every(of=frozenset({"value", "grad"}))
+        assert backend.intervention_support == InterventionSupport.every(of=frozenset({"value", "grad"}), passes=True)
 
 
 class TestTLFwdWHooksBatched:

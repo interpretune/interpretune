@@ -255,9 +255,9 @@ l_fts_callback_results = {
     },
 }
 
-# TransformerBridge Canonical FTS Results (3-phase schedule: 54 → 90 → 219 params)
-# Canonical HF naming with _original_component wrappers, +2 params/block vs HookedTransformer due to
-# joint QKV projections
+# TransformerBridge Canonical FTS Results (3-phase schedule: 54 → 90 → 218 params)
+# These counts include each block's joint QKV weight and bias. TransformerLens 4.5 stores GPT-2's
+# synthetic unembedding bias as a buffer, so it does not contribute to the final thaw.
 l_tl_bridge_fts_multiphase_callback_results = {
     0: {
         "curr_depth": 0,
@@ -302,7 +302,7 @@ l_tl_bridge_fts_multiphase_callback_results = {
         "current_ckpt_depth": 0,
         "best_ckpt_depth": 0,
         "best_ckpt_pgs_len": 1,
-        "curr_thawed_params": 219,
+        "curr_thawed_params": 218,
         "optim_pg_len": 3,
         "ckpt_cback_current_ckpt_depth": 0,
         "ckpt_cback_best_ckpt_depth": 0,
@@ -314,16 +314,16 @@ l_tl_bridge_fts_multiphase_callback_results = {
         "current_ckpt_depth": 0,
         "best_ckpt_depth": 0,
         "best_ckpt_pgs_len": 1,
-        "curr_thawed_params": 219,
+        "curr_thawed_params": 218,
         "optim_pg_len": 3,
         "ckpt_cback_current_ckpt_depth": 0,
         "ckpt_cback_best_ckpt_depth": 0,
     },
 }
 
-# TransformerBridge TL Names FTS Results (3-phase schedule: 54 → 90 → 221 physical params)
-# TL-style names (blocks.9.attn.W_Q) resolved by the TransformerLens view; counts are the physical parameters thawed,
-# joint QKV params included as storage aliases of the q/k/v splits (48 → 80 → 197 TL names)
+# TransformerBridge TL Names FTS Results (3-phase schedule: 54 → 90 → 220 physical params)
+# The TransformerLens view resolves TL-style names (blocks.9.attn.W_Q). The physical parameter counts
+# include the joint QKV parameters as storage aliases of the q/k/v splits.
 l_tl_bridge_fts_tl_names_multiphase_callback_results = {
     0: {
         "curr_depth": 0,
@@ -368,7 +368,7 @@ l_tl_bridge_fts_tl_names_multiphase_callback_results = {
         "current_ckpt_depth": 0,
         "best_ckpt_depth": 0,
         "best_ckpt_pgs_len": 1,
-        "curr_thawed_params": 221,
+        "curr_thawed_params": 220,
         "optim_pg_len": 3,
         "ckpt_cback_current_ckpt_depth": 0,
         "ckpt_cback_best_ckpt_depth": 0,
@@ -380,20 +380,23 @@ l_tl_bridge_fts_tl_names_multiphase_callback_results = {
         "current_ckpt_depth": 0,
         "best_ckpt_depth": 0,
         "best_ckpt_pgs_len": 1,
-        "curr_thawed_params": 221,
+        "curr_thawed_params": 220,
         "optim_pg_len": 3,
         "ckpt_cback_current_ckpt_depth": 0,
         "ckpt_cback_best_ckpt_depth": 0,
     },
 }
 
-# TransformerBridge TL Names without the implicit norm thaw (3-phase schedule: 42 → 78 → 221 physical params)
+# TransformerBridge TL Names without the implicit norm thaw (3-phase schedule: 42 → 78 → 220 physical params)
 # The configuration selects TransformerBridgeView with `implicit_norm_thaw` off (#841) and the first phase names only
 # attention and MLP tensors, so layers 9-11 thaw without their 12 norm parameters (each block's 12 attention and MLP
 # tensors plus its joint QKV weight and bias, 14 per block); the final phase names those norms and the final norm. With
-# the thaw on, the same schedule thaws 54 → 90 → 221, as the schedule naming whole blocks does.
+# the thaw on, the same schedule thaws 54 → 90 → 220.
 l_tl_bridge_fts_tl_names_no_norm_thaw_callback_results = {
-    epoch: {**results, "curr_thawed_params": {54: 42, 90: 78}.get(results["curr_thawed_params"], 221)}
+    epoch: {
+        **results,
+        "curr_thawed_params": {54: 42, 90: 78}.get(results["curr_thawed_params"], results["curr_thawed_params"]),
+    }
     for epoch, results in l_tl_bridge_fts_tl_names_multiphase_callback_results.items()
 }
 
