@@ -175,7 +175,9 @@ A circuit-tracer composition over nnsight attributes a split model as it does a 
 declares splits each attention and MLP block inside and makes the activation whole again at the block's output, and
 attribution reads, replaces and injects gradients only there. `generate_attribution_graph` (with live or frozen
 attention, and with `offload='cpu'`) and `feature_intervention` therefore need nothing from the caller, and every rank
-gets the same graph. Every rank makes every call, since the forward and backward passes are shared.
+gets the same graph, up to rounding. Every rank makes every call, since the forward and backward passes are shared. When
+`max_feature_nodes` is below the number of active features, the features are ranked to choose them, and every rank
+takes the first rank's ranking, so that all of them attribute the same features in each pass.
 
 - Set `circuit_tracer_cfg.tune_base: true`. It registers the base model, whose layers the plan selects; a composition
   without it is refused.
@@ -204,7 +206,8 @@ run_cfg:
   plan's mesh. A rank holds its share of every unit, and gathers a unit whole around each call that reads it: the
   methods circuit-tracer calls directly (`encode`, `decode`, `encode_sparse`, `decode_sparse`, `compute_skip`,
   `_get_decoder_vectors`) and a latent model's `encode` and `decode`. The unit is resharded as the outermost call
-  returns, so at most one unit is whole at a time.
+  returns, so at most one unit is whole at a time. An attribution holds whole, until it ends, the units its backward
+  passes read: transcoders with a skip connection, and attached latent models.
 - Every rank makes every call, as it does for the split layers, so each gather is collective and the readings equal the
   unsharded run's: an attribution graph, with `offload='cpu'` and live attention, and feature interventions.
 - A transcoder's activation function (a JumpReLU's threshold) stays whole on every rank: it is small, and circuit-tracer

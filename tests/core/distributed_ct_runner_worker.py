@@ -36,6 +36,45 @@ def store_rows(store) -> dict:
     return rows
 
 
+def scale_influences(rank: int) -> None:
+    """Stand in for an accelerator's rounding, which the CPU ranks do not have: scale each influence by a factor of
+    the rank's own, so that without a shared ranking every rank would attribute other features."""
+    from circuit_tracer.attribution import attribute_nnsight
+
+    own = attribute_nnsight.compute_partial_influences
+    generator = torch.Generator().manual_seed(rank)
+
+    def scaled(*args, **kwargs):
+        influences = own(*args, **kwargs)
+        return influences * (torch.rand(influences.shape, generator=generator) + 0.01) if rank else influences
+
+    attribute_nnsight.compute_partial_influences = scaled
+
+
+def watch_whole_transcoders() -> list[int]:
+    """Record, at each batch of attributed features, how many FSDP2 transcoder units are held whole."""
+    import gc
+
+    from circuit_tracer.attribution import context_nnsight
+    from circuit_tracer.transcoder import SingleLayerTranscoder
+    from torch.distributed.fsdp import FSDPModule
+
+    seen: list[int] = []
+    transcoders: list[torch.nn.Module] = []
+    context = context_nnsight.AttributionContext
+    compute_batch = context.compute_batch
+
+    def watched(self, *args, **kwargs):
+        if not seen:
+            transcoders.extend(m for m in gc.get_objects() if isinstance(m, SingleLayerTranscoder))
+        units = [m for m in transcoders if isinstance(m, FSDPModule)]
+        seen.append(sum(not hasattr(m.W_enc, "full_tensor") for m in units))
+        return compute_batch(self, *args, **kwargs)
+
+    context.compute_batch = watched
+    return seen
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out-dir", required=True)
@@ -43,6 +82,10 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=670, help="rank 0's model seed; rank r builds from seed + r")
     parser.add_argument("--shard-latents", action="store_true", help="under tp, shard the transcoders too")
     parser.add_argument("--shard-size", type=int, default=1, help="under ddp, the ranks each replica is sharded across")
+    parser.add_argument("--max-feature-nodes", type=int, default=None, help="cap each graph's features")
+    parser.add_argument(
+        "--influence-noise", action="store_true", help="scale the influences each rank but the first ranks features by"
+    )
     args = parser.parse_args()
 
     import os
@@ -55,9 +98,12 @@ def main() -> None:
 
     rank = int(os.environ.get("RANK", "0"))
     out_dir = Path(args.out_dir)
+    whole_units = watch_whole_transcoders()
+    if args.influence_noise:
+        scale_influences(rank)
     with toy_replacement_model_loading(seed=args.seed + rank):
         run_cfg = AnalysisRunnerCfg(
-            it_session=toy_circuit_tracer_session(),
+            it_session=toy_circuit_tracer_session(args.max_feature_nodes),
             analysis_cfgs=[AnalysisCfg(target_op=it.compute_attribution_graph)],
             cache_dir=out_dir / f"rank{rank}" / "cache",
             max_epochs=1,
@@ -78,6 +124,7 @@ def main() -> None:
         ),
         "mesh_shape": list(run.mesh.shape) if run is not None and run.mesh is not None else None,
         "writes_outputs": run is None or run.writes_outputs,
+        "whole_transcoders_in_backward": whole_units,
     }
     torch.save(record, out_dir / f"rank{rank}.pt")
 

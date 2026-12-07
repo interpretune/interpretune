@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 from typing import TypeAlias, Any, TYPE_CHECKING, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -147,6 +148,82 @@ def _whole_weight_references(replacement_model: Any) -> Iterator[None]:
     finally:
         for name, tensor in placed.items():
             setattr(replacement_model, name, tensor)
+
+
+@contextmanager
+def _one_feature_ranking(replacement_model: Any) -> Iterator[None]:
+    """Have every rank of a ``tp`` run attribute the features the mesh's first rank ranks highest, for the block.
+
+    For a prompt with more active features than ``max_feature_nodes``, circuit-tracer chooses the next features to
+    attribute by ranking their influence, which each rank computes from its own edges. On accelerators those differ by
+    rounding, so the ranks would choose different features for a backward pass they share, and their collectives would
+    no longer match. The ranks therefore take the first rank's influences. A model whose layers no ``tp`` mesh splits
+    is left alone: no rank shares its backward passes.
+
+    Raises:
+        MisconfigurationException: If the ranks found different numbers of nodes, so that no ranking fits them all.
+    """
+    import importlib
+
+    import torch.distributed as dist
+
+    module = getattr(replacement_model, "_module", replacement_model)
+    params = module.parameters() if isinstance(module, nn.Module) else ()
+    meshes = (getattr(param.data, "device_mesh", None) for param in params)
+    mesh = next((m for m in meshes if m is not None and "tp" in (m.mesh_dim_names or ())), None)
+    if mesh is None:
+        yield
+        return
+    group = mesh.get_group("tp")
+    attribution: Any = importlib.import_module(f"circuit_tracer.attribution.attribute_{replacement_model.backend}")
+    own_influences = attribution.compute_partial_influences
+    checked = False
+
+    def first_rank_influences(*args: Any, **kwargs: Any) -> torch.Tensor:
+        nonlocal checked
+        influences = own_influences(*args, **kwargs)
+        if not checked:  # a broadcast between tensors of different sizes would hang or mix them up
+            counts: list[Any] = [None] * dist.get_world_size(group)
+            dist.all_gather_object(counts, len(influences), group=group)
+            if len(set(counts)) > 1:
+                raise MisconfigurationException(
+                    f"The ranks of placement 'tp' found different numbers of graph nodes for one prompt ({counts}), so"
+                    " they cannot attribute it together. Give every rank the same prompt, weights and settings."
+                )
+            checked = True
+        dist.broadcast(influences, group=group, group_src=0)
+        return influences
+
+    attribution.compute_partial_influences = first_rank_influences
+    try:
+        yield
+    finally:
+        attribution.compute_partial_influences = own_influences
+
+
+def _requested_device(device: str) -> str:
+    """``device``, with a bare ``cuda`` resolved to this rank's accelerator under a distributed launcher.
+
+    circuit-tracer reads a bare ``cuda`` as the first accelerator. The model is built before the process group is
+    joined, which is when the rank's accelerator becomes the current one, so the launcher's ``LOCAL_RANK`` names it.
+    """
+    if device == "cuda" and int(os.environ.get("WORLD_SIZE", "1")) > 1:
+        return f"cuda:{os.environ.get('LOCAL_RANK', '0')}"
+    return device
+
+
+def _place_replacement_model(replacement_model: Any, device: str) -> None:
+    """Move an nnsight replacement model to ``device`` when loading left part of it elsewhere.
+
+    nnsight can leave the base model on the first accelerator whatever device was requested, while the transcoders load
+    on the requested one; attribution and every placement need both on one device.
+    """
+    target = torch.device(device)
+    if target.type == "cuda" and target.index is None:
+        target = torch.device("cuda", 0)  # as circuit-tracer reads it
+    module = replacement_model._module
+    if any(tensor.device != target for tensor in [*module.parameters(), *module.buffers()]):
+        replacement_model.to(target)
 
 
 # The per-layer transcoder methods circuit-tracer calls outside `forward`, each reading the transcoder's parameters.
@@ -687,14 +764,20 @@ class BaseCircuitTracerModule(BaseITModule):
                 "`offload='disk'`",
                 "it saves and reloads whole weights; use `offload='cpu'` or none",
             )
+        # Transcoders without a skip connection are read before the forward pass only, through calls that gather them,
+        # so they need not be held whole. A skip connection's weight is read again by every backward pass.
+        transcoders = _replacement_transcoders(self)
+        skips = getattr(self.replacement_model, "skip_transcoder", True)
+        read_once = [transcoders] if transcoders is not None and not skips else []
         with (
             attribution_frozen(self.replacement_model, self) as thawed,
             offload_keeps_parameters(attribution_kwargs["offload"]),
-            unsharded_units(self),  # attribution's backward starts from captured activations, not FSDP2's hooks
+            # attribution's backward starts from captured activations, not FSDP2's hooks
+            unsharded_units(self, leave=read_once),
             _whole_weight_references(self.replacement_model),
+            _one_feature_ranking(self.replacement_model),
         ):
             graph = attribute(prompt=prompt, model=self.replacement_model, **attribution_kwargs)
-        transcoders = _replacement_transcoders(self)
         tc_ids = {id(p) for p in transcoders.parameters()} if transcoders is not None else set()
         if any(id(p) not in tc_ids for p in thawed):
             rank_zero_warn(REFIT_SUGGESTION)
@@ -811,8 +894,15 @@ class CircuitTracerNNsightModuleMixin(NNsightAttributeMixin):
                 elif device_entry is not None:
                     nnsight_kwargs["device"] = str(device_entry)
 
+        if isinstance(nnsight_kwargs.get("device"), str):
+            nnsight_kwargs["device"] = _requested_device(nnsight_kwargs["device"])
+
         # Load the NNsight replacement model
         self._load_replacement_model(pretrained_kwargs=nnsight_kwargs)
+        split = "device_map" in nnsight_kwargs or (circuit_tracer_cfg and circuit_tracer_cfg.device_map is not None)
+        meta = self.it_cfg.hf_from_pretrained_cfg is not None and self.it_cfg.hf_from_pretrained_cfg.meta_init
+        if (device := nnsight_kwargs.get("device")) and not (split or meta or nnsight_kwargs.get("remote")):
+            _place_replacement_model(self._replacement_model, str(device))
 
         # Apply generation config to the underlying HF model (NNSightReplacementModel extends TransformersModel)
         self._apply_generation_config()  # provided by BaseNNsightModule
