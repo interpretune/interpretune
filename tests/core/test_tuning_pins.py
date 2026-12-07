@@ -181,7 +181,7 @@ class TestChecking:
 
     def test_an_imported_books_pins_bind(self, tmp_path):
         (tmp_path / "pinned.yaml").write_text(yaml.safe_dump(pinned_book(BOOK, _root())), encoding="utf-8")
-        outer = {"schema_version": 13, "name": "outer", "imports": {"p": "pinned.yaml"}, "sets": {"s": "@p.resid1"}}
+        outer = {"schema_version": 14, "name": "outer", "imports": {"p": "pinned.yaml"}, "sets": {"s": "@p.resid1"}}
         (tmp_path / "outer.yaml").write_text(yaml.safe_dump(outer), encoding="utf-8")
         assert book_sets(tmp_path / "outer.yaml", _root())
         with pytest.raises(PinMismatchError):
@@ -272,7 +272,7 @@ class TestSchedules:
 
     @property
     def _book(self):
-        return {"schema_version": 13, "name": "tiny", "requires": self.PINS, "sets": {"bias": "leaf:bias"}}
+        return {"schema_version": 14, "name": "tiny", "requires": self.PINS, "sets": {"bias": "leaf:bias"}}
 
     def test_a_book_pinned_to_the_loaded_models_runs(self, tmp_path):
         self._train(self._module(), tmp_path, self._book)
@@ -291,7 +291,7 @@ class TestSchedules:
         from finetuning_scheduler.core.schedule import FTSConfigurationError
 
         (tmp_path / "pinned.yaml").write_text(yaml.safe_dump(self._book), encoding="utf-8")
-        outer = {"schema_version": 13, "name": "outer", "imports": {"p": "pinned.yaml"}, "sets": {"s": "@p.bias"}}
+        outer = {"schema_version": 14, "name": "outer", "imports": {"p": "pinned.yaml"}, "sets": {"s": "@p.bias"}}
         self._train(self._module(), tmp_path, outer, "@s")
         assert self.trained == ["bias"]
         with pytest.raises(FTSConfigurationError, match="do not apply through this view"):

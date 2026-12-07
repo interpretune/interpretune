@@ -2137,7 +2137,7 @@ class TestGradientReadouts:
             "name": "logit-difference-plus-projection",
             "model": book_model,
             "book": {
-                "schema_version": 13,
+                "schema_version": 14,
                 "name": "readout-sets",
                 "portability": "checkpoint",
                 "applies_to": {"models": [book_model]},

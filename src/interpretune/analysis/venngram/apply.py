@@ -164,6 +164,21 @@ def split_site(site: str) -> tuple[int | None, str]:
     return (int(m.group(1)), m.group(2)) if m else (None, site)
 
 
+def visit_refusal(stage: Any) -> str | None:
+    """Why ``stage`` cannot be translated when it is bound to one execution pass, or ``None`` when it is not.
+
+    A looped model runs a layer several times in one forward, and a stage's ``visit`` names one of those runs. The
+    translations here name a hook site, which is every run of its layer, so a bound stage translated anyway would edit
+    passes the treatment leaves alone, with plausible output and no error.
+    """
+    if stage.visit is None:
+        return None
+    return (
+        f"it applies at pass {stage.visit.passes} of layers {list(stage.visit.layers)} alone (`visit`), and this "
+        "translation writes at every pass of a layer"
+    )
+
+
 def _value_refusal(op: Any) -> str | None:
     """Why a whole-activation op's value cannot be applied: its transforms have no members to evaluate over."""
     value = op.value
@@ -828,10 +843,10 @@ def treatment_interventions(
 
     Raises:
         MisconfigurationException: For a treatment whose weights were not applied, anything this module cannot translate
-            (see :func:`op_refusal`), an unmapped token scope, a unit- or feature-targeted site whose width was not
-            supplied, a unit outside its site's width, an operand whose width differs from a supplied site width, a
-            value neither the book's nor the supplied tables can give, or a graph target without ``token_ids`` or with a
-            node its anchor does not place, naming the stage and op. Run
+            (see :func:`op_refusal` and :func:`visit_refusal`), an unmapped token scope, a unit- or feature-targeted
+            site whose width was not supplied, a unit outside its site's width, an operand whose width differs from a
+            supplied site width, a value neither the book's nor the supplied tables can give, or a graph target without
+            ``token_ids`` or with a node its anchor does not place, naming the stage and op. Run
             :func:`~interpretune.analysis.venngram.support.require_supported` first for the full list at once.
     """
     if flow not in FLOWS:
@@ -846,6 +861,8 @@ def treatment_interventions(
         )
     payload: dict[str, list[InterventionSpec]] = {}
     for i, stage in enumerate(treatment.stages):
+        if (refusal := visit_refusal(stage)) is not None:
+            raise MisconfigurationException(f"stage {i} ({stage.site}): {refusal}")
         if stage.tokens.kind not in _POSITION_SCOPES:
             raise MisconfigurationException(
                 f"stage {i} ({stage.site}): token scope `{stage.tokens.kind}` has no interpretune position scope"
@@ -958,7 +975,8 @@ def treatment_feature_interventions(
         ``replacement_model.feature_intervention``.
 
     Raises:
-        MisconfigurationException: For any op :func:`feature_op_refusal` refuses, a backend not honouring ``constant``,
+        MisconfigurationException: For any op :func:`feature_op_refusal` refuses, a stage bound to one execution pass
+            (:func:`visit_refusal`), a backend not honouring ``constant``,
             an ``add`` or ``scale`` without a clean capture (undeclared, or not passed), a member or position the
             capture has no activation for, a value neither the book's nor the supplied tables can give, or a graph
             target without ``token_ids`` or with a node its anchor does not place, naming the stage and op.
@@ -967,6 +985,8 @@ def treatment_feature_interventions(
         raise MisconfigurationException(f"this backend cannot take a treatment's computed values: {why}")
     interventions: list[tuple[int, int, int, float]] = []
     for i, stage in enumerate(treatment.stages):
+        if (refusal := visit_refusal(stage)) is not None:
+            raise MisconfigurationException(f"stage {i} ({stage.site}): {refusal}")
         for j, op in enumerate(stage.ops):
             where = f"stage {i} ({stage.site}) op {j} (`{op.op}`)"
             refusal = feature_op_refusal(treatment, stage, op) or _relative_op_refusal(op, support, clean_activations)

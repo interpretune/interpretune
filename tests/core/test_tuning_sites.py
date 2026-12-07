@@ -340,7 +340,7 @@ class TestPeftWrapped:
 
 
 BOOK = {
-    "schema_version": 13,
+    "schema_version": 14,
     "name": "steering",
     "sets": {"resid1": "point:hook_resid_post & layers:1", "mlp1_in": "point:mlp.hook_in & layers:1"},
 }

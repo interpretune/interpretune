@@ -40,7 +40,7 @@ def _treatment(op: str, dose: float, feature: int, tokens):
                 "name": "relative-feature-treatment",
                 "model": {"id": "m", "revision": "r1"},
                 "book": {
-                    "schema_version": 13,
+                    "schema_version": 14,
                     "name": "features",
                     "portability": "checkpoint",
                     "applies_to": {"models": [{"id": "m", "revision": "r1"}]},
