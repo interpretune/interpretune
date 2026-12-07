@@ -31,6 +31,8 @@ pytest.importorskip("lightning")
 LIMITS = {"max_epochs": 6, "limit_train_batches": 2, "limit_val_batches": 2}
 # a large `min_delta` makes the second phase plateau within a CPU-sized run
 MIN_DELTA = 2.0
+# parameters thawed in each phase of the GPT-2 schedule
+THAWED_BY_DEPTH = {0: 26, 1: 74, 2: 148}
 
 
 def _publish_rte(monkeypatch) -> str:
@@ -130,6 +132,34 @@ def test_the_core_loop_and_lightning_agree_phase_by_phase(rte_component, clean_c
     assert core["best_score"] == pytest.approx(lightning["best_score"], rel=1e-5)
 
 
+def _transitions_by_the_rule(val_losses: list[float]) -> list[int]:
+    """The epochs the configured rule changes phase in, for a three-phase run with these validation losses.
+
+    A phase ends after one epoch (``patience: 1``) whose loss is not more than ``MIN_DELTA`` below the best so far, and
+    phase 0 no later than its ``max_transition_epoch`` (2).
+    """
+    best, transitions = float("inf"), []
+    for epoch, loss in enumerate(val_losses[:-1]):
+        improved = loss + MIN_DELTA < best
+        best = loss if improved else best
+        if len(transitions) < 2 and (not improved or (not transitions and epoch + 1 == 2)):
+            transitions.append(epoch + 1)
+    return transitions
+
+
+def _check_bf16_hosts(core: dict, lightning: dict) -> None:
+    """Both hosts agree, and change phase in the epochs the recorded losses and the configured rule give."""
+    assert core["transition_epochs"] == lightning["transition_epochs"]
+    assert core["transition_epochs"] == _transitions_by_the_rule([e["val_loss"] for e in core["epochs"]])
+    assert core["final_depth"] == lightning["final_depth"] == 2
+    assert core["best_depth"] == lightning["best_depth"] == 2
+    assert [e["thawed"] for e in core["epochs"]] == [e["thawed"] for e in lightning["epochs"]]
+    assert [len(e["thawed"]) for e in core["epochs"]] == [THAWED_BY_DEPTH[e["depth"]] for e in core["epochs"]]
+    assert [e["val_loss"] for e in core["epochs"]] == pytest.approx(
+        [e["val_loss"] for e in lightning["epochs"]], rel=1e-3
+    )
+
+
 @RunIf(min_cuda_gpus=1, bf16_cuda=True, min_gpu_mem_gb=5.5)
 def test_the_hosts_agree_in_bf16_mixed_with_accumulation(rte_component_gpu, clean_cli_env, tmp_path, monkeypatch):
     """bf16-mixed with two-step accumulation on both hosts: the same thawed sets and transition epochs, and
@@ -139,21 +169,55 @@ def test_the_hosts_agree_in_bf16_mixed_with_accumulation(rte_component_gpu, clea
     CLI runs then take from half an hour to over an hour.
 
     With accumulation over the CPU-sized limit of 2 batches, each epoch is one optimizer step on the two batches' mean
-    loss rather than two steps, so the loss trajectory differs from the fp32 run's and the plateau transition lands
-    earlier (3, not 5): phase 1's first epoch already improves the validation loss by less than ``MIN_DELTA``.
+    loss rather than two steps, so the loss trajectory differs from the fp32 run's. Phase 1's first epoch improves on
+    the best loss by almost exactly ``MIN_DELTA``, so whether it counts as an improvement, and the phase 2 transition
+    lands at epoch 4 rather than 3, depends on the last bits of bf16 kernels. The expected epochs therefore come from
+    the recorded losses and the configured rule, not from one stack's outcome.
     """
     core = _run("core", rte_component_gpu, tmp_path, monkeypatch, bf16_mixed=True, gpu=True)
     lightning = _run("lightning", rte_component_gpu, tmp_path, monkeypatch, bf16_mixed=True, gpu=True)
     assert core["devices"] == lightning["devices"] == ["cuda:0"]
-    assert core["transition_epochs"] == lightning["transition_epochs"]
-    assert core["transition_epochs"] == [2, 3]
-    assert core["final_depth"] == lightning["final_depth"] == 2
-    assert core["best_depth"] == lightning["best_depth"] == 2
-    assert [e["thawed"] for e in core["epochs"]] == [e["thawed"] for e in lightning["epochs"]]
-    assert [len(e["thawed"]) for e in core["epochs"]] == [26, 26, 74, 148, 148]
-    assert [e["val_loss"] for e in core["epochs"]] == pytest.approx(
-        [e["val_loss"] for e in lightning["epochs"]], rel=1e-3
-    )
+    _check_bf16_hosts(core, lightning)
+
+
+def _bf16_record(val_losses: list[float], transitions: list[int]) -> dict:
+    """What a host records for a bf16 run with these losses that changes phase in these epochs."""
+    depths = [sum(epoch >= t for t in transitions) for epoch in range(len(val_losses))]
+    epochs = [
+        {"epoch": i, "depth": depth, "thawed": [f"p{n}" for n in range(THAWED_BY_DEPTH[depth])], "val_loss": loss}
+        for i, (depth, loss) in enumerate(zip(depths, val_losses))
+    ]
+    return {"epochs": epochs, "transition_epochs": transitions, "final_depth": depths[-1], "best_depth": depths[-1]}
+
+
+# one GPU's losses on two PyTorch versions: epoch 2 is 1.945 and 2.078 below the best loss, either side of `MIN_DELTA`
+BF16_RUNS = {
+    "below_min_delta": ([10.3671875, 10.0703125, 8.421875, 4.541015625, 2.650390625], [2, 3]),
+    "above_min_delta": ([10.5703125, 10.03125, 8.4921875, 6.80859375, 3.83203125], [2, 4]),
+}
+
+
+@pytest.mark.parametrize("run", BF16_RUNS)
+def test_the_bf16_check_accepts_the_rule_and_refuses_a_wrong_phase_change_or_host(run):
+    """The GPU comparison's checks pass on a recorded run and fail on planted errors.
+
+    Each run passes with the phase changes its losses call for. It fails when both hosts change phase an epoch off, and
+    when the hosts differ in their losses, phase changes or thawed parameters.
+    """
+    losses, transitions = BF16_RUNS[run]
+    good = _bf16_record(losses, transitions)
+    _check_bf16_hosts(good, _bf16_record(losses, transitions))
+    wrong = _bf16_record(losses, [2, 7 - transitions[1]])  # 3 for 4 and 4 for 3, on both hosts
+    with pytest.raises(AssertionError):
+        _check_bf16_hosts(wrong, wrong)
+    with pytest.raises(AssertionError):
+        _check_bf16_hosts(good, wrong)
+    with pytest.raises(AssertionError):
+        _check_bf16_hosts(good, _bf16_record([*losses[:-1], losses[-1] * 1.01], transitions))
+    other = _bf16_record(losses, transitions)
+    other["epochs"][-1]["thawed"] = other["epochs"][-1]["thawed"][:-1]
+    with pytest.raises(AssertionError):
+        _check_bf16_hosts(good, other)
 
 
 def _torchrun(revision: str, work: Path, cli: Path, meta_init_load: str | None) -> list[dict]:
