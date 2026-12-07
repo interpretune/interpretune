@@ -243,7 +243,7 @@ git-deps = [
     "sae-dashboard @ git+https://github.com/speediedan/SAEDashboard.git@f428a579132aa68061304c51492f79fb6d47dbda",
     # finetuning-scheduler by git SHA until 2.15.0 is published (#758): see its `override-dependencies` entry, which
     # carries the same URL and replaces the lock file's release pin at install. Kept here too so an install still gets
-    # it once a relock drops it from the lock (`--no-emit-package`). The SHA is finetuning-scheduler #256
+    # it once a relock drops it from the lock (`--no-emit-package`). The SHA is finetuning-scheduler main with #256
     # (its support record at schema 10 and its address book at 14, and `venngram>=0.1.0` in its metadata), over main with #253 (its shipped documents at
     # venngram's current-only schemas, the registry at index@df16ef01) and #254 (an `expert_tp`
     # parallel style), over #249 (on venngram main after its
@@ -256,7 +256,7 @@ git-deps = [
     # restores one earlier phase's best, `best:<depth>`, and `PlateauTransition` can judge each phase against its own
     # best), #195 (per-phase `refreeze` and `restore`) and #177 (venngram's address books, support record and registry
     # lookup), which depends on venngram.
-    "finetuning-scheduler @ git+https://github.com/speediedan/finetuning-scheduler@a395537dfea3ae3048135bcc4724052caddbff8e",
+    "finetuning-scheduler @ git+https://github.com/speediedan/finetuning-scheduler@d6ddd6a32b1b58eefa91d5a9fada80b54cf15cfc",
     # nbpress publishes and renders notebooks (#778); the example notebooks it publishes live in interpretune/examples
     # now, and here it holds `interpretune.utils.notebook_config` to the same answers and strips notebooks at commit.
     # A development dependency only, never package metadata. The same commit is the `rev` of its hooks in
@@ -354,7 +354,7 @@ override-dependencies = [
     # this. The lock script leaves it out of the universal lock (`--no-emit-package`), whose 2.13.0 pin is
     # replaced by this at install. RETIRE it, and raise the `tune` extra's floor to 2.15.0, once 2.15.0
     # is published.
-    "finetuning-scheduler @ git+https://github.com/speediedan/finetuning-scheduler@a395537dfea3ae3048135bcc4724052caddbff8e",
+    "finetuning-scheduler @ git+https://github.com/speediedan/finetuning-scheduler@d6ddd6a32b1b58eefa91d5a9fada80b54cf15cfc",
 ]
 # exclude dependencies ignore a dependency altogether (transitive or direct); we also use an excludes
 # FILE (requirements/ci/excludes.txt) for the from-source installs, which uv reads via UV_EXCLUDE.
