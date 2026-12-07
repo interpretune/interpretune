@@ -11,7 +11,7 @@ from interpretune.analysis.venngram import check_treatment, require_supported, s
 from interpretune.utils import MisconfigurationException
 
 BOOK = {
-    "schema_version": 13,
+    "schema_version": 14,
     "name": "units",
     "portability": "checkpoint",
     "applies_to": {"models": [{"id": "m", "revision": "r1"}]},
@@ -133,7 +133,7 @@ class TestCheckTreatment:
 
         support = _support()
         document = support_mapping(support)
-        assert document["schema_version"] == 9 and set(document["sections"]) == {"treatments"}
+        assert document["schema_version"] == 10 and set(document["sections"]) == {"treatments"}
         record = SupportRecord.from_mapping(document)
         reread = record.treatments
         assert record.name == support.name
@@ -164,3 +164,24 @@ class TestCheckTreatment:
         )
         report = conformance.check(f"local:{root}", supports=[record])
         assert report.ok, [(d.path, d.error, dict(d.refusals)) for d in report.documents]
+
+
+def test_a_pass_bound_stage_and_the_low_rank_affine_op_are_refused_until_they_are_applied():
+    support = _support(capture=False)
+    assert support.passes is False and "low_rank_affine" not in support.ops
+    assert "passes" not in support_mapping(support)["sections"]["treatments"]
+
+    ops = [{"op": "add", "target": {"set": "chess"}, "value": {"dose": 1.0}}]
+    bound = _treatment(site="mlp.out.hook_in", tokens="last", visit={"layers": [15], "passes": 3}, ops=ops)
+    with pytest.raises(MisconfigurationException, match="pass 3 of layers .*does not bind a stage"):
+        require_supported(bound, support)
+
+    factors = {"down": {"values": [1.0, 0.0], "shape": [2, 1]}, "up": {"values": [0.0, 1.0], "shape": [1, 2]}}
+    edit = _treatment(
+        operands={"edit": {"basis": "jlens_folded", "low_rank_map": factors}},
+        site="blocks.3.hook_resid_pre",
+        tokens="last",
+        ops=[{"op": "low_rank_affine", "operand": "edit"}],
+    )
+    with pytest.raises(MisconfigurationException, match="low_rank_affine"):
+        require_supported(edit, support)

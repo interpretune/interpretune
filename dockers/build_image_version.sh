@@ -23,7 +23,9 @@ build_version(){
 
 # ROCm twin of build_version (#703): the base from dockers/base-rocm, then the same azpl-init layer on top of it.
 # iv_ref carries ["rocm"] (the wheel index) in place of ["cuda"], and ["channel"] as build_version does. The tags carry
-# the backend (base-rocm<ver>-..., ...-rocm<ver>-azpl-init), so they can never shadow a CUDA tag.
+# the backend (base-rocm<ver>-..., ...-rocm<ver>-azpl-init), so they can never shadow a CUDA tag. An optional ["sdk"]
+# (a ROCm SDK release such as 10.1.0, #1001) replaces the torch wheel's SDK wheels and joins the backend part of both
+# tags (rocm<ver>-sdk<sdk>), so an image on a replaced SDK never shadows one on the wheel's own.
 build_rocm_version(){
 	local -n iv_ref="$1"
 	base_name=$2
@@ -31,11 +33,13 @@ build_rocm_version(){
 	echo "Building ROCm base image name: ${base_name}" >> $docker_build_log
 	docker image build -t ${base_name} -f dockers/base-rocm/Dockerfile --build-arg ROCM_VERSION=${iv_ref['rocm']} \
 	  --build-arg PYTHON_VERSION=${iv_ref['python']} --build-arg PYTORCH_VERSION=${iv_ref['pytorch']} \
-	  --build-arg TORCH_CHANNEL=${iv_ref['channel']:-} --no-cache . >> $docker_build_log
+	  --build-arg TORCH_CHANNEL=${iv_ref['channel']:-} --build-arg ROCM_SDK_VERSION=${iv_ref['sdk']:-} \
+	  --no-cache . >> $docker_build_log
 	docker tag ${base_name} ${registry_name}:${base_name} >> $docker_build_log
 	echo "Building ROCm azpl-init image name: ${azpl_name}" >> $docker_build_log
 	docker image build -t ${azpl_name} -f dockers/it-az-base/Dockerfile \
-	  --build-arg PYTHON_VERSION=${iv_ref["python"]} --build-arg CUST_BASE=rocm${iv_ref["rocm"]}- \
+	  --build-arg PYTHON_VERSION=${iv_ref["python"]} \
+	  --build-arg CUST_BASE=rocm${iv_ref["rocm"]}${iv_ref["sdk"]:+-sdk${iv_ref["sdk"]}}- \
 	  --build-arg PYTORCH_VERSION=${iv_ref["pytorch"]} --no-cache . >> $docker_build_log
 	docker tag ${azpl_name} ${registry_name}:${azpl_name} >> $docker_build_log
 }

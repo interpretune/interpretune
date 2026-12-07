@@ -116,6 +116,10 @@ schedule and `max_name_column_width` from configuration, point `class_path` at
 Enable one profiler per run: the PyTorch profiler or the memory profiler below, not both. `ITConfig` refuses a
 configuration that enables both.
 
+**AMD GPUs with ROCm 10.1.** A run that uses the PyTorch profiler can hang, because of a fault in ROCm's
+`rocprofiler-sdk` ([ROCm/rocm-systems#11623](https://github.com/ROCm/rocm-systems/issues/11623)). This applies to both
+interfaces above. Set `ROCPROFILER_QUEUE_INTERPOSITION=0` in the environment before starting Python to avoid it.
+
 ## Memory profiling: `memprofiler_cfg`
 
 The `memprofiler` extension runs on finetuning-scheduler's profiling core (`finetuning_scheduler.profiling`), the same
