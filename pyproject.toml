@@ -166,7 +166,7 @@ examples = [
     # 4.0 removes the HookedTransformer stack, leaving TransformerBridge as the only model path, which is
     # the only one interpretune builds. sae-dashboard caps transformer-lens below 3.x (`^2.2.0`), hence
     # the matching entry in [tool.uv] override-dependencies / requirements/ci/overrides.txt.
-    "transformer-lens >=4,<5",
+    "transformer-lens >=4.5,<5",
     # 6.55.0 is the first release that imports under transformer-lens 4.0 (earlier ones fail on
     # `transformer_lens.HookedTransformer`). Never install the old fork `speediedan/SAELens@86f90b3d`: 20
     # duplicate YAML keys in its `pretrained_saes.yaml` bind 10 `-pt-` transcoder entries to the wrong weights.
@@ -353,7 +353,11 @@ override-dependencies = [
     # replaced transformers' Gemma 2 and 3 `eager_attention_forward` for the whole process, which breaks the
     # nnsight backend's attention hooks once any bridge (circuit-tracer's TransformerLens backend included)
     # has been built.
-    "transformer-lens==4.1.0",
+    # 4.5 reads the cache argument used by Transformers 5.24 and adapts Ouro's mask arguments.
+    "transformer-lens==4.5.0",
+    # The 4.5 wheel caps Transformers below 5.24 despite carrying the relevant fixes.
+    # Keep the tested Transformers version exact because uv overrides also replace the CI lock's pin.
+    "transformers==5.24.0",
     # transformer-lens 4.0 requires jaxtyping>=0.3, and sae-dashboard caps it below 0.3 (`^0.2.28`).
     # sae-dashboard imports only the annotation types (`Float`, `Int`, `Bool`) and never type-checks at
     # runtime, and every one of its modules imports under jaxtyping 0.3.
