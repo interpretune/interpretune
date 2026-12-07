@@ -419,6 +419,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/). 
 
 ### Changed
 
+- CI and the GPU images run the PyTorch 2.16 release candidate (`torch` 2.16.0 from the test channel), with ROCm 10.1 on AMD ([#1349](https://github.com/interpretune/interpretune/issues/1349)).
+
 - The `tune` extra requires `finetuning-scheduler >= 2.15.0`, the first release with the `TunableView` protocol, and the `conformance` extra now declares it too ([#760](https://github.com/interpretune/interpretune/issues/760)). Development and CI installs take finetuning-scheduler's main branch (2.16.0.dev0) by commit.
 
 - The circuit-tracer docs say which attribution regime serves which question: keep `freeze_attention` and `freeze_norms` at their frozen defaults for circuits and pruning, read a live graph as a diagnostic, and predict an edit's effect by attribution patching. They cite the measurements behind that: circuits pruned from a graph with patterns and norms live were less faithful in a pre-registered test, and attribution patching predicted interventions far better ([#1320](https://github.com/interpretune/interpretune/issues/1320)).
