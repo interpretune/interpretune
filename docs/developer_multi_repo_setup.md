@@ -54,9 +54,10 @@ The build proceeds in a fixed order:
 
 1. Create/clear the venv and install torch (CUDA/CPU/prerelease per `--torch-backend` and
    `requirements/ci/torch-pre.txt`).
-2. Install interpretune editable plus its `git-deps` dependency group (git-pinned circuit-tracer, sae-lens,
-   sae-dashboard); transformer-lens, nnsight and finetuning-scheduler all come from release pins instead —
-   `finetuning-scheduler >= 2.13.0` sits in the `lightning` extra, not in `git-deps`.
+2. Install interpretune editable plus its `git-deps` dependency group (git-pinned circuit-tracer,
+   sae-dashboard and finetuning-scheduler, the last at a commit of its main branch); sae-lens, transformer-lens and
+   nnsight come from releases instead. A user's install takes finetuning-scheduler from PyPI (`finetuning-scheduler >= 2.15.0`,
+   in the `tune` extra).
 3. Install the locked CI requirements (`requirements/ci/requirements.txt`, a universal lock — torch is
    deliberately excluded from it).
 4. Install each `--from-source` package **last**, editable, so local checkouts override the PyPI/git
