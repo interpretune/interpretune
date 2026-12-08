@@ -5,7 +5,11 @@ This module tests the updated analysis injection framework.
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -379,7 +383,6 @@ def test_install_updates_stale_submodule_attributes(tmp_path):
     circuit-tracer, whose lazy package __getattr__ resolves exactly this path: the attribution hooks were inserted and
     verified yet never fired.
     """
-    import sys
     import textwrap
 
     print("=" * 80)
@@ -417,8 +420,6 @@ def test_install_updates_stale_submodule_attributes(tmp_path):
     try:
         import staleattr_pkg
         import staleattr_pkg.worker  # -- sets the (soon stale) parent attribute
-
-        from pathlib import Path
 
         hooks = {
             "stale_point": FileHook(
@@ -492,3 +493,31 @@ def test_patched_import_follows_future_import(tmp_path, docstring):
     import_line = lines.index("from interpretune.analysis.injection.analysis_hook_patcher import HOOK_REGISTRY")
     assert import_line > lines.index("from __future__ import annotations")
     assert "    HOOK_REGISTRY.execute('ap_after_value', locals())" in lines
+
+
+def test_patched_modules_are_removed_when_the_process_exits(tmp_path):
+    """A patched module stays readable while its process runs, and nothing of it is left in the temporary
+    directory."""
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "worker.py").write_text("def run():\n    result = 42\n    return result\n", encoding="utf-8")
+    temp_dir = tmp_path / "temp"
+    temp_dir.mkdir()
+    script = """
+import sys
+from pathlib import Path
+from interpretune.analysis.injection import analysis_hook_patcher as patcher
+from interpretune.analysis.injection.config_parser import FileHook
+hook = FileHook(point_id="p", file_path=Path("worker.py"), regex_pattern="result = ", description="probe")
+patched = patcher.patch_target_package_files({"p": hook}, sys.argv[1], "pkg")["pkg.worker"]
+patcher.create_patched_module_loader("patched_worker", patched)
+assert patched.is_file() and sys.modules["patched_worker"].run() == 42
+print(patched)
+"""
+    env = {**os.environ, "TMPDIR": str(temp_dir), "TEMP": str(temp_dir), "TMP": str(temp_dir)}
+    proc = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path / "pkg")], env=env, capture_output=True, text=True, timeout=300
+    )
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    patched = Path(proc.stdout.strip().splitlines()[-1])
+    assert temp_dir.resolve() in patched.resolve().parents, "the probe did not write under the temporary directory"
+    assert not patched.parent.exists()

@@ -127,7 +127,7 @@ class TestExtendsResolution:
         with pytest.raises(FileNotFoundError, match="which does not exist"):
             resolve_extends_path(tmp_path / "mine.yaml", "interpretune.harness:configs/nope.yaml")
 
-    def test_a_resource_inside_a_ZIPPED_package_materializes_to_a_real_readable_file(self, tmp_path):
+    def test_a_resource_inside_a_ZIPPED_package_materializes_to_a_real_readable_file(self, tmp_path, monkeypatch):
         """The case that fails silently without `as_file`.
 
         For an unpacked install the traversable is already a `Path`, so `str()` of it happens to work and
@@ -138,6 +138,7 @@ class TestExtendsResolution:
         import sys
         import zipfile
 
+        monkeypatch.setattr("tempfile.tempdir", str(tmp_path))  # where the resource is copied to
         archive = tmp_path / "zipped_pkg.zip"
         with zipfile.ZipFile(archive, "w") as zf:
             zf.writestr("zipped_experiment_pkg/__init__.py", "")
@@ -154,7 +155,7 @@ class TestExtendsResolution:
             sys.path.remove(str(archive))
             sys.modules.pop("zipped_experiment_pkg", None)
 
-    def test_two_same_named_resources_in_one_package_do_not_collide(self, tmp_path):
+    def test_two_same_named_resources_in_one_package_do_not_collide(self, tmp_path, monkeypatch):
         """Fails against a basename-keyed cache, which is the shape a config tree actually has.
 
         `configs/base.yaml` and `configs/gemma/base.yaml` is not a contrived pair; it is how these trees are organized.
@@ -165,6 +166,7 @@ class TestExtendsResolution:
         import sys
         import zipfile
 
+        monkeypatch.setattr("tempfile.tempdir", str(tmp_path))  # where the resources are copied to
         archive = tmp_path / "collide.zip"
         with zipfile.ZipFile(archive, "w") as zf:
             zf.writestr("collide_pkg/__init__.py", "")
