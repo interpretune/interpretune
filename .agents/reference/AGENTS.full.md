@@ -281,7 +281,7 @@ Where pins live and how to refresh them:
   `requirements/ci/overrides.txt` (and `requirements/ci/excludes.txt` still keeps those caps from
   re-resolving TL during `--from-source` installs).
 - `pyproject.toml` `[dependency-groups] git-deps` — the remaining git SHA pins (circuit-tracer,
-  sae-dashboard, finetuning-scheduler). These are excluded from the universal lock, so every bump needs
+  sae-dashboard, nbpress). These are excluded from the universal lock, so every bump needs
   hand validation (dashboard parity gates + core suite in a scratch env) before folding it into `it_latest`.
 - `requirements/ci/requirements.txt` — the CI lock; regenerate with `./requirements/utils/lock_ci_requirements.sh`.
 - Any rebuild that changes benchmark-relevant deps (torch, transformer_lens, nnsight, sae_lens,
@@ -923,7 +923,7 @@ instructions file rather than in this published one.
 
 ## Important Caveats
 
-- **Git dependencies** (circuit_tracer, sae_dashboard) are pinned to specific commits in `pyproject.toml`'s `git-deps` group; transformer_lens and nnsight are release pins carried by `[tool.uv] override-dependencies` + `requirements/ci/overrides.txt`, and finetuning_scheduler is a plain release floor (`>= 2.13.0`) in the `lightning` extra
+- **Git dependencies** (circuit_tracer, sae_dashboard) are pinned to specific commits in `pyproject.toml`'s `git-deps` group; transformer_lens and nnsight are release pins carried by `[tool.uv] override-dependencies` + `requirements/ci/overrides.txt`, and finetuning_scheduler is a plain release floor (`>= 2.15.0`) in the `tune` and `conformance` extras
 - **Type checking:** Enabled for every module under `src/`, the relocated research and notebook trees included; there is no exclusion list, so a module that cannot be typed is fixed or removed rather than exempted. All `tests/` files are excluded
 - **Full test suite requires ML dependencies** — tests will fail without proper env setup
 - **Import guards:** `tests/core/test_adapters_import_time.py` prevents accidental eager imports
