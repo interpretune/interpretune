@@ -152,7 +152,8 @@ it.hub.pull_ops("speediedan/jlens_steering_ops", revision="<sha>")
 
 Trusted Hub code must not change under the consumer, so demo notebooks pin
 the revision they validated against and the trust opt-in (`IT_TRUST_REMOTE_CODE`)
-is set explicitly at the pull site. Republishing is a pin workflow (publish,
+is set explicitly at the pull site. The pin is the consuming environment's own (see
+[the trust posture](hub_trust_posture.md)). Republishing is a pin workflow (publish,
 re-pull at the revision, re-validate), and the README records measured claims
 with the issue or commit that grounds them — never a pointer to an open
 investigation, whose resolution would silently date the claim.

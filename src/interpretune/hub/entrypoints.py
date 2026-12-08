@@ -172,13 +172,22 @@ def find_entrypoint_owner(stem: str, *, cache_dir: Path | None = None) -> tuple[
     entrypoints cannot supply them, and the caller reports the miss by name either way.
     """
     from interpretune.hub.cache import scan_cached_repos
-    from interpretune.hub.components import IT_COMPONENTS_HUB_CACHE, resolve_component_manifest
+    from interpretune.hub.components import (
+        IT_COMPONENTS_HUB_CACHE,
+        ComponentPinEvictedError,
+        resolve_component_manifest,
+    )
+    from interpretune.utils.logging import rank_zero_warn
 
     owners: list[tuple[str, str]] = []
     root = Path(cache_dir) if cache_dir is not None else Path(IT_COMPONENTS_HUB_CACHE)
     for repo in sorted(scan_cached_repos(root), key=lambda r: r.repo_id):
         try:
             manifest, _, _ = resolve_component_manifest(repo.repo_id, cache_dir=cache_dir)
+        except ComponentPinEvictedError as exc:
+            # the miss the caller reports would not name the cause; another component may still own the stem
+            rank_zero_warn(str(exc.args[0]))
+            continue
         except Exception:
             continue
         rels = []

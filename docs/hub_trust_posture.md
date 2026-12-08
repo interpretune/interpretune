@@ -157,7 +157,24 @@ the resolved commit, and op discovery loads exactly that revision from then on, 
 `main` has moved to. A pinned revision evicted from the cache is refused with the restore gesture,
 never silently substituted. Inspect pins with `it.hub.op_pins()`; move one by pulling at another
 revision; release one, explicitly, with `it.hub.unpin_ops(repo)`. (`revision="main"` is not a pin:
-it means the moving default, exactly like omitting the argument.) A pinned `it.hub.pull(repo, revision=...)` records its commit where cache-only resolution looks, and resolution prefers it over `refs/main` until `it.hub.unpin(repo)` releases it, so a later republish cannot change what your environment loads; a pinned pull into a clean cache is loadable on its own, and `load` / `load_hub_adapter` also take an explicit `revision`.
+it means the moving default, exactly like omitting the argument.)
+
+A pinned `it.hub.pull(repo, revision=...)` works the same way for components. Resolution prefers the pin
+over `refs/main` until `it.hub.unpin(repo)` releases it, so a later republish cannot change what your
+environment loads, and a pinned revision that has been evicted is refused. A pinned pull into a clean cache
+is loadable on its own, and `load` / `load_hub_adapter` also take an explicit `revision`.
+
+**A pin belongs to the environment that recorded it.** The caches are shared by every environment of a
+user, so pins are kept per environment (its `sys.prefix`), in a `<cache>_pins` directory beside the cache:
+pinning or releasing a repo in one environment changes nothing in another. Set `IT_HUB_PIN_SET=<name>` to
+use a named set instead, either to give one job its own pins or to share pins between environments. A
+pull that moves a pin warns, naming both commits. A pin recorded for the whole cache by an earlier version
+is the default of every environment that has not pinned or released that repo itself.
+
+**A process keeps the component snapshot it first resolved.** If another process moves `refs/main` or the
+pin while yours runs, later loads in your process return the same snapshot and warn. They switch only when
+your process pulls or unpins the component, or names a `revision`. A job that starts new processes as it
+goes should pin its components under its own `IT_HUB_PIN_SET`, because each new process resolves afresh.
 
 **Run without remote code at all.** Set `IT_TRUST_REMOTE_CODE=0`. Everything that does not require
 executing publisher code keeps working: local modules and datamodules, hub-resident configurations

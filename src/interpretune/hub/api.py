@@ -89,7 +89,8 @@ def pull_experiment(
     )
 
     manifest, commit = pull_component_manifest(repo_id, revision=revision, cache_dir=cache_dir, token=token)
-    canonical, body = _fetch(repo_id, key, revision=commit, cache_dir=cache_dir, token=token)
+    # the same commit for both fetches; only a revision the caller named is a pin
+    canonical, body = _fetch(repo_id, key, revision=commit, cache_dir=cache_dir, token=token, pin=False)
     snapshot = pull_experiment_payloads(repo_id, manifest, key, commit, cache_dir=cache_dir, token=token)
     return canonical, body, snapshot
 
@@ -130,8 +131,9 @@ def pull_ops(
 
     An explicit ``revision`` (other than ``"main"``) is a durable PIN: op discovery loads that
     revision from now on, beating ``refs/main``, so a republish cannot change what a pinned environment
-    executes. Move the pin by pulling at another revision; release it with :func:`unpin_ops`; inspect it
-    with :func:`op_pins`. A pinned revision evicted from the cache is refused at discovery (with the
+    executes. The pin belongs to this environment, or to the pin set ``IT_HUB_PIN_SET`` names; other environments
+    sharing the cache keep theirs. Move the pin by pulling at another revision; release it with :func:`unpin_ops`;
+    inspect it with :func:`op_pins`. A pinned revision evicted from the cache is refused at discovery (with the
     restore/release gesture), never silently substituted.
     """
     from interpretune.hub.opcollections import pull_op_collection
@@ -199,8 +201,9 @@ def hub_presence(repo_id: str, revision: str | None = None, *, token: str | None
 def unpin(repo_id: str, *, cache_dir: Path | None = None) -> bool:
     """Release a component repo's revision pin; returns whether one existed.
 
-    A pinned ``pull`` (any revision other than ``main``) records its commit where cache-only resolution looks,
-    and resolution prefers it over ``refs/main`` so a republish cannot change what a pinned environment loads.
+    A pinned ``pull`` (any revision other than ``main``) records its commit for this environment (or the pin set
+    ``IT_HUB_PIN_SET`` names), and resolution prefers it over ``refs/main`` so a republish cannot change what a pinned
+    environment loads. Other environments sharing the cache keep their own pins.
     Releasing it is a trust decision, so it is an explicit verb rather than a side effect of an unpinned pull.
     """
     from interpretune.hub.components import clear_component_pin
@@ -216,9 +219,9 @@ def unpin_ops(repo_id: str, *, cache_dir: Path | None = None, reload: bool = Tru
     it re-exposes the environment to whatever the publisher pushes next -- which is why it is an
     explicit verb rather than a side effect of any pull.
     """
-    from interpretune.hub.pins import clear_op_pin
+    from interpretune.hub.pins import clear_pin
 
-    existed = clear_op_pin(repo_id, cache_root=cache_dir)
+    existed = clear_pin(repo_id, _ops_cache_root(cache_dir))
     if existed and reload:
         from interpretune.analysis.ops.dispatcher import DISPATCHER
 
@@ -226,17 +229,26 @@ def unpin_ops(repo_id: str, *, cache_dir: Path | None = None, reload: bool = Tru
     return existed
 
 
+def _ops_cache_root(cache_dir: Path | None) -> Path:
+    if cache_dir is not None:
+        return Path(cache_dir)
+    # late import: the value discovery itself resolves
+    from interpretune.analysis import IT_ANALYSIS_HUB_CACHE
+
+    return Path(IT_ANALYSIS_HUB_CACHE)
+
+
 def op_pins(*, cache_dir: Path | None = None) -> dict[str, dict]:
-    """The active op-collection pins, keyed by repo id, each annotated with whether its revision is cached.
+    """This environment's op-collection pins, keyed by repo id, each annotated with whether its revision is cached.
 
     ``cached: False`` means discovery is currently REFUSING that collection (a pinned revision is never
     silently substituted); restore it with ``pull_ops(repo_id, revision=<commit>)`` or release it with
     :func:`unpin_ops`.
     """
-    from interpretune.hub.pins import _default_cache_root, list_op_pins
+    from interpretune.hub.pins import list_pins
 
-    root = Path(cache_dir) if cache_dir is not None else _default_cache_root()
-    pins = list_op_pins(cache_root=root)
+    root = _ops_cache_root(cache_dir)
+    pins = list_pins(root)
     for repo_id, record in pins.items():
         user, _, repo = repo_id.partition("/")
         record["cached"] = (root / f"models--{user}--{repo}" / "snapshots" / record["commit"]).is_dir()

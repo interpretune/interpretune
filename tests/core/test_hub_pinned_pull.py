@@ -15,10 +15,12 @@ import yaml
 
 from interpretune.hub.components import (
     COMPONENT_PIN_REF,
+    ComponentPinEvictedError,
     cached_component_revisions,
     read_component_pin,
     resolve_component_manifest,
 )
+from interpretune.hub.pins import record_pin
 
 SHA_A = "a" * 40
 SHA_B = "b" * 40
@@ -131,7 +133,7 @@ class TestPinnedPullIsAddressable:
         import interpretune as it
 
         it.hub.pull(REPO, revision=SHA_A, cache_dir=hub)
-        (hub / "models--org--pinned" / "refs" / COMPONENT_PIN_REF).unlink()
+        it.hub.unpin(REPO, cache_dir=hub)
         with pytest.raises(
             KeyError, match=r"cached .* but no revision is addressed.*revision='a+'.*pull\('org/pinned'\)"
         ):
@@ -150,3 +152,125 @@ class TestPinnedPullIsAddressable:
 
         assert "revision" in inspect.signature(load_hub_adapter).parameters
         assert "revision" in inspect.signature(load).parameters
+
+
+def _as_another_environment(monkeypatch, tmp_path):
+    """Resolve and pin as a second environment on the same cache: another ``sys.prefix``, no process state."""
+    from interpretune.hub import components
+
+    monkeypatch.setattr("sys.prefix", str(tmp_path / "other_venv"))
+    monkeypatch.setattr(components, "_resolved_in_process", {})
+
+
+class TestAPinBelongsToItsEnvironment:
+    def test_another_environments_pinned_pull_moves_nothing_here(self, hub, tmp_path, monkeypatch):
+        import interpretune as it
+
+        it.hub.pull(REPO, revision=SHA_A, cache_dir=hub)
+        with monkeypatch.context() as other:
+            _as_another_environment(other, tmp_path)
+            it.hub.pull(REPO, revision=SHA_B, cache_dir=hub)
+            assert resolve_component_manifest(REPO, cache_dir=hub)[2] == SHA_B
+        monkeypatch.setattr("interpretune.hub.components._resolved_in_process", {})  # a later process of this one
+        assert resolve_component_manifest(REPO, cache_dir=hub)[2] == SHA_A
+        assert not (hub / "models--org--pinned" / "refs" / COMPONENT_PIN_REF).exists()
+
+    def test_an_evicted_pin_is_refused_not_replaced_by_main(self, hub):
+        import shutil
+
+        import interpretune as it
+
+        it.hub.pull(REPO, revision=SHA_A, cache_dir=hub)
+        it.hub.pull(REPO, cache_dir=hub)
+        shutil.rmtree(hub / "models--org--pinned" / "snapshots" / SHA_A)
+        with pytest.raises(ComponentPinEvictedError, match=rf"pull\('org/pinned', revision='{SHA_A}'\).*unpin"):
+            resolve_component_manifest(REPO, cache_dir=hub)
+
+    def test_a_cache_wide_ref_is_the_default_until_released(self, hub):
+        import interpretune as it
+
+        it.hub.pull(REPO, revision=SHA_A, cache_dir=hub)
+        it.hub.unpin(REPO, cache_dir=hub)
+        it.hub.pull(REPO, cache_dir=hub)
+        ref = hub / "models--org--pinned" / "refs" / COMPONENT_PIN_REF
+        ref.write_text(SHA_A, encoding="utf-8")
+        assert resolve_component_manifest(REPO, cache_dir=hub)[2] == SHA_A
+        assert it.hub.unpin(REPO, cache_dir=hub) is True
+        assert resolve_component_manifest(REPO, cache_dir=hub)[2] == SHA_B
+        assert ref.is_file(), "environments that still read the cache-wide pin keep it"
+
+    def test_an_unpinned_pull_over_a_pin_says_the_pin_still_governs(self, hub):
+        import interpretune as it
+
+        it.hub.pull(REPO, revision=SHA_A, cache_dir=hub)
+        with pytest.warns(UserWarning, match="loads keep resolving the pin"):
+            it.hub.pull(REPO, cache_dir=hub)
+
+    @pytest.mark.parametrize("revision", [None, SHA_B])
+    def test_an_experiment_pull_pins_only_a_revision_the_caller_named(self, hub, monkeypatch, revision):
+        """It fetches the manifest twice, the second time at the commit the first one resolved to."""
+        import interpretune as it
+        from interpretune.hub import components
+
+        manifest = {"it_schema_version": 1, "kinds": ["experiment"], "experiments": {"e": {"config": "configs/e.yaml"}}}
+        fetch = _fake_hub(hub, {SHA_B: manifest}, main=SHA_B)
+
+        def download(repo_id, filename, **kwargs):
+            path = Path(fetch(repo_id, "it_component.yaml", **kwargs)).parent / filename
+            if filename == "configs/e.yaml":
+                path.parent.mkdir(exist_ok=True)
+                path.write_text("EXPERIMENT_NAME: e\n", encoding="utf-8")
+            return str(path)
+
+        monkeypatch.setattr(components, "hf_hub_download", download)
+        assert it.hub.pull_experiment(REPO, "e", revision=revision, cache_dir=hub)[0] == "e"
+        assert read_component_pin(REPO, cache_dir=hub) == revision
+
+
+class TestAProcessKeepsTheSnapshotItResolved:
+    """A long job must not switch snapshots because another process moved the ref or the pin underneath it."""
+
+    @staticmethod
+    def _move_main(hub):
+        (hub / "models--org--pinned" / "refs" / "main").write_text(SHA_A, encoding="utf-8")
+
+    @staticmethod
+    def _move_pin(hub):
+        record_pin(REPO, SHA_A, SHA_A, hub)
+
+    @pytest.mark.parametrize("move", ["_move_main", "_move_pin"])
+    def test_a_move_by_another_process_is_reported_and_not_followed(self, hub, move):
+        import interpretune as it
+
+        it.hub.pull(REPO, revision=SHA_A, cache_dir=hub)
+        it.hub.unpin(REPO, cache_dir=hub)
+        it.hub.pull(REPO, cache_dir=hub)
+        assert resolve_component_manifest(REPO, cache_dir=hub)[2] == SHA_B
+        getattr(self, move)(hub)
+        with pytest.warns(UserWarning, match=f"moved it to {SHA_A[:12]}.*keeps {SHA_B[:12]}"):
+            assert resolve_component_manifest(REPO, cache_dir=hub)[2] == SHA_B
+        assert resolve_component_manifest(REPO, cache_dir=hub, revision=SHA_A)[2] == SHA_A, "a named revision is obeyed"
+
+    def test_this_process_asking_for_a_revision_moves_it(self, hub):
+        import interpretune as it
+
+        it.hub.pull(REPO, cache_dir=hub)
+        assert resolve_component_manifest(REPO, cache_dir=hub)[2] == SHA_B
+        it.hub.pull(REPO, revision=SHA_A, cache_dir=hub)
+        assert resolve_component_manifest(REPO, cache_dir=hub)[2] == SHA_A
+        it.hub.unpin(REPO, cache_dir=hub)
+        assert resolve_component_manifest(REPO, cache_dir=hub)[2] == SHA_B
+
+    def test_a_snapshot_that_is_gone_is_refused_by_name(self, hub):
+        import shutil
+
+        import interpretune as it
+
+        it.hub.pull(REPO, revision=SHA_A, cache_dir=hub)
+        it.hub.unpin(REPO, cache_dir=hub)
+        it.hub.pull(REPO, cache_dir=hub)
+        resolve_component_manifest(REPO, cache_dir=hub)
+        self._move_main(hub)
+        shutil.rmtree(hub / "models--org--pinned" / "snapshots" / SHA_B)
+        with pytest.raises(KeyError, match="no longer cached, so this process cannot keep it"):
+            resolve_component_manifest(REPO, cache_dir=hub)
