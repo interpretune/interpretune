@@ -8,7 +8,7 @@ import yaml
 pytest.importorskip("venngram", reason="the venngram extra is not installed")
 
 from interpretune.analysis.backends.capabilities import InterventionSupport, PositionScope
-from interpretune.analysis.backends.interventions import InterventionSpec, _apply_op_to_region
+from interpretune.analysis.backends.interventions import InterventionSpec, LowRankMap, _apply_op_to_region
 from interpretune.analysis.venngram import (
     check_treatment,
     export_book,
@@ -181,6 +181,16 @@ class TestRefusals:
                 {HOOK: InterventionSpec(VECTOR, "reject", -0.5)}, "non-negative `fraction`", id="reject-fraction"
             ),
             pytest.param({HOOK: InterventionSpec(VECTOR, "clamp")}, "neither bound", id="clamp"),
+            pytest.param(
+                {HOOK: InterventionSpec(VECTOR, "replace_with_error")},
+                "op `replace_with_error` has no writer",
+                id="rwe",
+            ),
+            pytest.param(
+                {HOOK: InterventionSpec(LowRankMap(torch.zeros(WIDTH, 2), torch.zeros(2, WIDTH)), "low_rank_affine")},
+                "op `low_rank_affine` has no writer",
+                id="low-rank-affine",
+            ),
         ],
     )
     def test_refused_by_name(self, interventions, match):

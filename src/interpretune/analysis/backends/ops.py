@@ -52,7 +52,8 @@ OpProbe = Callable[[torch.Generator], tuple[torch.Tensor, torch.Tensor, Mapping[
 
 #: An op's execution: ``(region, operand, spec) -> edited region``. ``region`` is what the spec's scope selected,
 #: flattened so its leading axis indexes independent rows; ``operand`` is the spec's tensor on the region's device and
-#: dtype; ``spec`` carries the op's scalar parameters (``scale_factor``, ``clamp_min``, ``clamp_max``, ...).
+#: dtype (for ``low_rank_affine``, its ``LowRankMap`` with every part moved so); ``spec`` carries the op's scalar
+#: parameters (``scale_factor``, ``clamp_min``, ``clamp_max``, ...).
 OpExecutor = Callable[[torch.Tensor, torch.Tensor, "InterventionSpec"], torch.Tensor]
 
 

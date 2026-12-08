@@ -2,11 +2,11 @@
 
 [Tuning](tuning.md) describes how every composition declares and attaches its finetuning-scheduler view.
 
-An *intervention* applies an op (`add`, `scale`, `reject`, `patch`, ...: venngram's op registry) to a site's activations, as [Interpretune Intervention APIs](interpretune_intervention_apis.md) describes. Kinds of intervention differ in the op and in where its operand comes from: a constant or a dose (a zero ablation), a value computed from the model (a concept direction, another run's activation), a [latent model](tuning_latent_models.md)'s reconstruction, or parameters of its own. `interpretune.tuning.interventions` is the seam for the last kind, *trainable* interventions, whose operand a schedule tunes. A steering vector is the `add` op with a learned vector; a learned per-unit gain is `scale`. Any trainable intervention can be attached at a site, on any backend but circuit-tracer (below), and scheduled by role.
+An *intervention* applies an op (`add`, `scale`, `reject`, `patch`, ...: venngram's op registry) to a site's activations, as [Interpretune Intervention APIs](interpretune_intervention_apis.md) describes. Kinds of intervention differ in the op and in where its operand comes from: a constant or a dose (a zero ablation), a value computed from the model (a concept direction, another run's activation), a [latent model](tuning_latent_models.md)'s reconstruction, or parameters of its own. `interpretune.tuning.interventions` is the seam for the last kind, *trainable* interventions, whose operand a schedule tunes. A steering vector is the `add` op with a learned vector; a learned per-unit gain is `scale`; a learned edit that depends on its input, a low-rank term and a bias, is `low_rank_affine`. Any trainable intervention can be attached at a site, on any backend but circuit-tracer (below), and scheduled by role.
 
 ## The seam
 
-- **`OpIntervention(op, operand, scale_factor=1.0)`**: applies `op` at every position with the operand's tensor (times `scale_factor`), through the same op math the analysis ops use (`apply_op`, its out-of-place form, so gradients reach the operand). `operand` is a module returning the tensor, or a shape (an `int` for one vector over the site's last axis, or a tuple such as `(n_heads, d_head)` for a per-head operand), for a `LearnedOperand` that starts where the op is the identity (`0` for `add`, `1 / scale_factor` for `scale`), so attaching it changes nothing until it trains. The ops applied so far are `add` and `scale`; other registered ops are refused.
+- **`OpIntervention(op, operand, scale_factor=1.0)`**: applies `op` at every position with the operand's tensor (times `scale_factor`), through the same op math the analysis ops use (`apply_op`, its out-of-place form, so gradients reach the operand). `operand` is a module returning the tensor, or a shape (an `int` for one vector over the site's last axis, or a tuple such as `(n_heads, d_head)` for a per-head operand), for a `LearnedOperand` that starts where the op is the identity (`0` for `add`, `1 / scale_factor` for `scale`), so attaching it changes nothing until it trains. The ops applied so far are `add`, `scale` and `low_rank_affine` ([below](#an-edit-that-depends-on-its-input)); other registered ops are refused.
 - **A steering vector** is `OpIntervention("add", d_model)`: its learned direction is the operand's tensor, `operand.value`.
 - **`attach_intervention(root, name, intervention, site, frozen=False)`**: registers the intervention as `interventions.<name>` on the module (so it is in the module's state dict and reachable by its view) and splices it in with a forward hook on the module at `site`, whose output (the first element of a tuple output) becomes `intervention(output)`. `detach_intervention(root, name)` removes it.
 - **Sites** are venngram site addresses, which name a site once for every backend: `point:hook_resid_post & layers:12` attaches at block 12's residual output on each of them. A module name under the interpretune module also works, but names the site on one composition only: `model.model.layers.12` on a core module, `hf_model.model.layers.12` on an nnsight module, or a TransformerLens bridge's hook point such as `model.blocks.12.hook_out`. Interpretune resolves an address on the composition (`interpretune.tuning.sites.resolve_site`): a TransformerLens composition through the hook points it exposes, in any spelling the activation-point vocabulary knows, and a core/HF or nnsight composition through its architecture's component map, under the model PEFT wraps when `lora_cfg` wraps it. An address that resolves to a module's input (`point:hook_resid_pre & layers:12`, block 12's residual input) is rewritten before that module runs. An address must select exactly one site of an activation's value, and a point the composition cannot place is refused, naming it. An address may reference a named set of an address book (`@resid13`), so one shared book names the site on every backend: pass the book's sets (`interpretune.tuning.sites.book_sets(book)`) as `attach_intervention(..., sets=)`, or give a configured intervention its book (`InterventionCfg(site="@resid13", book="steering.yaml")`, a local path or a venngram store reference). A book entry that names units (`steer: "point:mlp.out.hook_in & layers:0 & units:[1, 6]"`) gives the splice its units too: `@steer` configures the same two-unit `UnitIntervention` as the literal address. The shipped configurations, examples and notebooks still to move to addresses are tracked in [#876](https://github.com/interpretune/interpretune/issues/876).
@@ -14,6 +14,20 @@ An *intervention* applies an op (`add`, `scale`, `reject`, `patch`, ...: venngra
 - **Placement:** an attached intervention takes the layer and component of the module at its site, so `role:intervention & layers:12:` selects the interventions spliced at layers 12 and above. Interpretune modules declare these placements with those of their [latent models](tuning_latent_models.md), in their cooperative `tunable_placements()`.
 
 Interventions without parameters (an ablation, a patch, a dose of a concept direction) need no role and no seam: the analysis ops apply them during a pass.
+
+## An edit that depends on its input
+
+`add` moves every input by the same vector. `low_rank_affine` moves each position's activation $x$, a row of $d$ entries, by an amount computed from it:
+
+$$
+x' = x + s \odot ((((x - m) \oslash s) A) B) + b
+$$
+
+where $A$ is a down factor ($d \times r$), $B$ an up factor ($r \times d$), $b$ a bias, $m$ and $s$ optional normalization statistics, and $\odot$ and $\oslash$ act elementwise. Without $m$ and $s$ it is $x' = x + (x A) B + b$. venngram defines the op and its operand kind (`low_rank_map`, with parts `down`, `up`, `bias`, `mean` and `scale`), and its conformance vectors are checked against interpretune's executor.
+
+`OpIntervention("low_rank_affine", (d_model, rank))` trains one: its operand is a `LearnedLowRankMap` whose `up` and `bias` start at zero, so attaching it changes nothing, and whose `down` starts small and random, so the first step's gradient reaches `up`. `LearnedLowRankMap(d_model, rank, bias=False)` drops the bias, and `mean=` and `scale=` fix the statistics, which are saved with the operand and never trained (`scale` divides the activation, so a zero or non-finite entry is refused). The operand's value is a `LowRankMap` (`interpretune.analysis.backends`), the operand an analysis payload passes to apply the same edit with `op: low_rank_affine`.
+
+The op has no dose, so a `scale_factor` other than `1.0` is refused, as are `copies` (an `add` or `scale` operand stacks its copies on a leading axis; a map of several tensors has none), unit selections, and a `positions` list, which carries one operand row per position. Edit every position, the last token, or one position per row (`row_positions`, below).
 
 **On a circuit-tracer composition** an intervention's role is merged with the transcoders' (only a conflicting declaration is refused), its site must be a module of the model circuit-tracer runs, and attribution sees it in the forward pass but never reaches its gradient: [Tuning: circuit-tracer](tuning_circuit_tracer.md#interventions-and-other-latent models-beside-the-transcoders). circuit-tracer's own interventions (`feature_intervention_forward`, and `model_fwd_intervention` on concept directions; [circuit-tracer backend support](circuit_tracer_backend_support.md)) carry no parameters, so they need no role.
 
@@ -30,7 +44,7 @@ module_cfg:
         site: "point:hook_resid_post & layers:12"  # block 12's residual output, on every backend
 ```
 
-`op` is `add` (the default, a steering vector) or `scale`, `shape` defaults to the model's hidden size (`config.hidden_size`, or a TransformerLens model's `cfg.d_model`), and `scale_factor` is a fixed multiplier on the operand. A configured intervention is always tunable: one attached frozen would start at the identity and never change. To hold a trained operand fixed, refreeze it in a later stage (below). To apply a precomputed one, attach it in code with `frozen="fitted"` for a value computed in the run or `frozen="artifact"` for one loaded from a saved source.
+`op` is `add` (the default, a steering vector), `scale` or `low_rank_affine`, `shape` defaults to the model's hidden size (`config.hidden_size`, or a TransformerLens model's `cfg.d_model`; `low_rank_affine` needs both sides of its down factor, `shape: [d_model, rank]`), and `scale_factor` is a fixed multiplier on the operand. A configured intervention is always tunable: one attached frozen would start at the identity and never change. To hold a trained operand fixed, refreeze it in a later stage (below). To apply a precomputed one, attach it in code with `frozen="fitted"` for a value computed in the run or `frozen="artifact"` for one loaded from a saved source.
 
 ## Selected units
 
@@ -88,7 +102,8 @@ gradient equal the full sequence's:
 ```python
 from interpretune.tuning.one_position import one_position_batch
 
-edit = attach_intervention(self, "read", OpIntervention("add", d_model), "point:state.active & layers:15 & passes:3")
+read = OpIntervention("low_rank_affine", (d_model, 32))
+edit = attach_intervention(self, "read", read, "point:state.active & layers:15 & passes:3")
 ...
 batch = one_position_batch(self.model, input_ids, read_positions, attention_mask, read_edits=[edit])
 logits = self.model(**batch).logits[:, -1]  # each row's read position

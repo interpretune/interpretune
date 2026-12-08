@@ -24,7 +24,7 @@ from interpretune.analysis.ops import dispatcher as dispatcher_module
 from interpretune.analysis.ops.dispatcher import AnalysisOpDispatcher
 from tests.hub_op_fixtures import CACHED_OP_REVISION
 
-CORE_OPS = {"replace", "add", "scale", "project", "reject", "patch", "clamp", "replace_with_error"}
+CORE_OPS = {"replace", "add", "scale", "project", "reject", "patch", "clamp", "replace_with_error", "low_rank_affine"}
 
 
 @pytest.fixture

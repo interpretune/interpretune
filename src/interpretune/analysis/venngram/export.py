@@ -57,7 +57,8 @@ from interpretune.utils import MisconfigurationException
 _TOKENS = {PositionScope.ALL_POSITIONS: "all", PositionScope.LAST_TOKEN: "last"}
 
 #: The operand ranks each operand-bearing op has a kind for: a vector, or a stack of them on a leading axis. An op
-#: outside this table (``replace_with_error``, an op a collection registers) has no writer here and is refused.
+#: outside this table and ``scale`` (``replace_with_error``, ``low_rank_affine``, an op a collection registers) has no
+#: writer here and is refused.
 _OPERAND_RANKS = {
     "add": (1,),
     "replace": (1,),
@@ -66,6 +67,9 @@ _OPERAND_RANKS = {
     "patch": (2,),
     "clamp": (1, 2),
 }
+
+#: The ops a spec may be written as.
+_WRITTEN_OPS = frozenset({"scale", *_OPERAND_RANKS})
 
 _NOT_SET_NAME = re.compile(r"[^A-Za-z0-9_-]")
 
@@ -196,6 +200,11 @@ class _BookWriter:
         scope = normalize_position_scope(spec.position_scope)
         if scope not in _TOKENS:
             raise MisconfigurationException(f"{where}: position scope `{scope.value}` has no venngram token scope")
+        # refused before the operand is read: `low_rank_affine`'s operand is a map of several tensors, not one
+        if name not in _WRITTEN_OPS:
+            raise MisconfigurationException(
+                f"{where}: op `{name}` has no writer here (written: {sorted(_WRITTEN_OPS)})"
+            )
         tensor = torch.as_tensor(spec.intervention_tensor).detach().cpu().float()
         if tensor.numel() == 0:
             raise MisconfigurationException(f"{where}: an empty tensor has nothing to write")
@@ -206,12 +215,8 @@ class _BookWriter:
             op, stage_site = self._scale_or_add(spec, tensor, site, layer, where)
         elif name == "replace":
             op = self._replace_op(tensor, where)
-        elif name in _OPERAND_RANKS:
-            op = self._span_op(spec, tensor, where)
         else:
-            raise MisconfigurationException(
-                f"{where}: op `{name}` has no writer here (written: {sorted({'scale', *_OPERAND_RANKS})})"
-            )
+            op = self._span_op(spec, tensor, where)
         tokens = _TOKENS[scope]
         if self.stages and (self.stages[-1]["site"], self.stages[-1]["tokens"]) == (stage_site, tokens):
             self.stages[-1]["ops"].append(op)

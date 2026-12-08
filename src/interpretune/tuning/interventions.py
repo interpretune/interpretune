@@ -20,9 +20,12 @@ the seam for the last kind, *trainable* interventions, whose operand is tuned by
 
 - :class:`OpIntervention`, an op applied at every position with an operand module's output, through the op math every
   model backend shares (:func:`~interpretune.analysis.backends.interventions.apply_op`). A steering vector is the
-  ``add`` op with a learned vector (``OpIntervention("add", d_model)``); a learned per-unit gain is ``scale``;
+  ``add`` op with a learned vector (``OpIntervention("add", d_model)``); a learned per-unit gain is ``scale``; a learned
+  edit that depends on its input, a low-rank term and a bias, is ``low_rank_affine``
+  (``OpIntervention("low_rank_affine", (d_model, rank))``);
 - :class:`LearnedOperand`, a trainable operand, initialized to its op's identity so attaching it changes nothing until
-  it trains;
+  it trains, and :class:`LearnedLowRankMap`, the trainable operand of ``low_rank_affine``, initialized to the identity
+  edit;
 - :func:`attach_intervention` and :func:`detach_intervention`, which register an intervention under the root's
   ``interventions`` and splice it in with a forward hook on the module whose output it rewrites;
 - :func:`intervention_roles`, the roles to declare: ``intervention:<name>`` (venngram's role vocabulary, as PEFT
@@ -50,12 +53,13 @@ than by attaching it frozen.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 from torch import nn
@@ -63,11 +67,14 @@ from torch import nn
 from interpretune.tuning.latents import _first, _require_reachable, _with_first
 from interpretune.tuning.sites import book_sets, is_site_address, registered_path, resolve_site
 
+if TYPE_CHECKING:
+    from interpretune.analysis.backends.interventions import LowRankMap
+
 # the `nn.ModuleDict` on the root that holds attached interventions, by name
 INTERVENTIONS_ATTR = "interventions"
 
 #: The ops a trainable intervention applies. Other registered ops are refused until a test covers them.
-TRAINABLE_OPS = frozenset({"add", "scale"})
+TRAINABLE_OPS = frozenset({"add", "scale", "low_rank_affine"})
 
 _NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
 _HOOKS_ATTR = "_intervention_hooks"
@@ -112,6 +119,85 @@ class LearnedOperand(nn.Module):
         return self.value
 
 
+class LearnedLowRankMap(nn.Module):
+    r"""The trainable operand of ``low_rank_affine``: a low-rank map, with optional fixed normalization statistics.
+
+    Its parts are a down factor $A$ ``(width, rank)``, an up factor $B$ ``(rank, width)`` and a bias $b$ ``(width,)``,
+    returned as a :class:`~interpretune.analysis.backends.interventions.LowRankMap`.
+
+    It starts at the identity edit: ``up`` and ``bias`` are zero, so the low-rank term and the bias are zero for every
+    input, and ``down`` is small and random (uniform in $\pm 1/\sqrt{d}$, as ``nn.Linear(width, rank)`` initializes its
+    weight), so the first gradient reaches ``up``. With both factors at zero, neither would ever receive one.
+
+    Args:
+        width: $d$, the width of the activation's last axis.
+        rank: $r$, the rank of the low-rank term.
+        bias: Whether to learn the bias, a part venngram's ``low_rank_map`` makes optional.
+        mean: The mean $m$ subtracted from the activation before the low-rank term, ``(width,)``, or ``None``.
+        scale: The scale $s$ the low-rank term's input is divided by and its output multiplied by, ``(width,)``, or
+            ``None``. Every entry must be finite and nonzero. ``mean`` and ``scale`` are statistics measured before
+            training, so they are buffers: saved with the operand and never trained.
+
+    Raises:
+        ValueError: If ``width`` or ``rank`` is not a positive integer, a statistic is not a tensor of shape
+            ``(width,)``, or ``scale`` has an entry that is zero or not finite.
+    """
+
+    bias: torch.Tensor | None
+    mean: torch.Tensor | None
+    scale: torch.Tensor | None
+
+    def __init__(
+        self,
+        width: int,
+        rank: int,
+        *,
+        bias: bool = True,
+        mean: torch.Tensor | None = None,
+        scale: torch.Tensor | None = None,
+    ) -> None:
+        super().__init__()
+        for name, size in (("width", width), ("rank", rank)):
+            if type(size) is not int or size < 1:
+                raise ValueError(f"a low-rank map's {name} must be a positive integer, got {size!r}")
+        bound = 1.0 / math.sqrt(width)
+        self.down = nn.Parameter(torch.empty(width, rank).uniform_(-bound, bound))
+        self.up = nn.Parameter(torch.zeros(rank, width))
+        self.register_parameter("bias", nn.Parameter(torch.zeros(width)) if bias else None)
+        self.register_buffer("mean", None if mean is None else self._statistic("mean", mean, width))
+        self.register_buffer("scale", None if scale is None else self._statistic("scale", scale, width))
+
+    def _statistic(self, name: str, value: torch.Tensor, width: int) -> torch.Tensor:
+        if not isinstance(value, torch.Tensor) or tuple(value.shape) != (width,):
+            shape = tuple(value.shape) if isinstance(value, torch.Tensor) else type(value).__name__
+            raise ValueError(f"a low-rank map's `{name}` is a tensor of shape ({width},), got {shape}")
+        if name == "scale" and not bool((torch.isfinite(value) & (value != 0)).all()):
+            raise ValueError(
+                "a low-rank map's `scale` divides the activation, so every entry must be finite and nonzero"
+            )
+        return value.detach().to(self.down.dtype).clone()
+
+    def forward(self) -> LowRankMap:
+        """The operand: the map's current parts."""
+        # imported here for the reason OpIntervention.forward imports the op seam there
+        from interpretune.analysis.backends.interventions import LowRankMap
+
+        return LowRankMap(self.down, self.up, self.bias, self.mean, self.scale)
+
+
+def _learned_operand(op: str, shape: int | Sequence[int], scale_factor: float, copies: int) -> nn.Module:
+    """The trainable operand an :class:`OpIntervention` given only a shape starts from, at its op's identity."""
+    dims = (shape,) if isinstance(shape, int) else tuple(shape)
+    if op == "low_rank_affine":
+        if len(dims) != 2:
+            raise ValueError(
+                "a low_rank_affine operand's shape is its `down` factor's, (width, rank): give both, such as"
+                f" (d_model, 32); got {shape!r}"
+            )
+        return LearnedLowRankMap(*dims)
+    return LearnedOperand((copies, *dims) if copies > 1 else dims, 0.0 if op == "add" else 1.0 / scale_factor)
+
+
 class OpIntervention(nn.Module):
     """An op applied at every position of a site's activations with a trainable operand.
 
@@ -120,15 +206,20 @@ class OpIntervention(nn.Module):
     model backend shares, so ``add`` here is the same ``add`` an analysis op applies.
 
     Args:
-        op: The op: ``add`` (``x + scale_factor * operand``) or ``scale`` (``x * (scale_factor * operand)``).
-        operand: A module returning the operand, or the operand's shape (an ``int`` or a tuple, as
-            :class:`LearnedOperand` takes) for a :class:`LearnedOperand` starting where the op is the identity (``0``
-            for ``add``, ``1 / scale_factor`` for ``scale``).
-        scale_factor: A fixed multiplier on the operand (nonzero).
+        op: The op: ``add`` (``x + scale_factor * operand``), ``scale`` (``x * (scale_factor * operand)``) or
+            ``low_rank_affine`` (the input-dependent edit its operand, a
+            :class:`~interpretune.analysis.backends.interventions.LowRankMap`, defines).
+        operand: A module returning the operand, or the operand's shape, for a trainable operand starting where the op
+            is the identity: an ``int`` or a tuple, as :class:`LearnedOperand` takes, for a :class:`LearnedOperand`
+            starting at ``0`` for ``add`` and ``1 / scale_factor`` for ``scale``; for ``low_rank_affine``, its ``down``
+            factor's shape ``(width, rank)``, for a :class:`LearnedLowRankMap` at the identity edit.
+        scale_factor: A fixed multiplier on the operand (nonzero). ``low_rank_affine`` takes none, as venngram declares
+            it, so it refuses any value but ``1.0``.
         copies: How many independent copies of the operand train together in one pass (several fits over one frozen
             model: cross-validation folds, seeds, learning-rate arms). Above ``1`` the operand has a leading copy axis,
             ``(copies, *shape)``, a shape given here allocating every copy at the op's identity, and each forward needs
-            ``row_copies``. See :func:`bind_rows`, :func:`per_copy_loss` and :func:`clip_grad_norm_per_copy`.
+            ``row_copies``. See :func:`bind_rows`, :func:`per_copy_loss` and :func:`clip_grad_norm_per_copy`. Copies
+            stack a tensor operand, so ``low_rank_affine`` trains one.
 
     Attributes:
         row_positions: ``None`` (the default) to edit every position, or one absolute position per batch row, set by
@@ -153,14 +244,20 @@ class OpIntervention(nn.Module):
             )
         if type(copies) is not int or copies < 1:
             raise ValueError(f"copies must be a positive integer, got {copies!r}")
+        if op == "low_rank_affine" and scale_factor != 1.0:
+            raise ValueError(
+                f"low_rank_affine takes no scale_factor (venngram declares it without a value), got {scale_factor}"
+            )
+        if op == "low_rank_affine" and copies != 1:
+            raise ValueError(
+                f"copies stack an `add` or `scale` operand on a leading axis; a low_rank_affine operand is a map of"
+                f" several tensors and trains one copy, got copies={copies}"
+            )
         self.op = op
         self.scale_factor = scale_factor
         self.copies = copies
         if not isinstance(operand, nn.Module):
-            shape = (operand,) if isinstance(operand, int) else tuple(operand)
-            operand = LearnedOperand(
-                (copies, *shape) if copies > 1 else shape, 0.0 if op == "add" else 1.0 / scale_factor
-            )
+            operand = _learned_operand(op, operand, scale_factor, copies)
         self.operand = operand
 
     def _spec(self, operand: torch.Tensor, row_positions: tuple[int, ...] | None) -> Any:
@@ -659,10 +756,11 @@ class InterventionCfg:
             (``point:hook_resid_post & layers:13``), which may reference a named set of ``book`` (``@steer_site``).
             Explicit ``units`` on an address allocate one learned value per selected unit, as a
             :class:`UnitIntervention`.
-        op: The op it applies (:data:`TRAINABLE_OPS`): ``add`` (a steering vector, the default) or ``scale``.
+        op: The op it applies (:data:`TRAINABLE_OPS`): ``add`` (a steering vector, the default), ``scale`` or
+            ``low_rank_affine``.
         shape: The operand's shape (an ``int``, or a list or tuple of them). Defaults to the model's hidden size
             (``config.hidden_size`` of an HF or nnsight model, ``cfg.d_model`` of a TransformerLens one): one vector
-            over a residual-stream site.
+            over a residual-stream site. ``low_rank_affine`` needs its ``down`` factor's shape, ``[width, rank]``.
         scale_factor: A fixed multiplier on the operand.
         book: The address book whose named sets ``site`` references: a local path to a book document, or a venngram
             store reference to a published one, so one shared book names the site on every backend.

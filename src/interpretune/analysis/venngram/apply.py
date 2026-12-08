@@ -896,9 +896,10 @@ def treatment_interventions(
                     # A treatment's operand is shared over its token set. Raw hook payloads instead carry one operand
                     # row per position; stacking explicitly preserves the treatment's broadcast semantics.
                     positions = tuple(stage.tokens.positions)
+                    operand = spec.intervention_tensor
+                    assert isinstance(operand, torch.Tensor)  # op_refusal refuses the one op taking a low-rank map
                     spec = spec._replace(
-                        positions=positions,
-                        intervention_tensor=torch.stack([spec.intervention_tensor] * len(positions)),
+                        positions=positions, intervention_tensor=torch.stack([operand] * len(positions))
                     )
                 payload.setdefault(f"blocks.{spec_layer}.{hooked}", []).append(spec)
     return {pattern: tuple(specs) for pattern, specs in payload.items()}
