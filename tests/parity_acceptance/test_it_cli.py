@@ -137,7 +137,8 @@ def gen_cli_args(
 # @pytest.mark.usefixtures("make_deterministic")
 @RunIf(min_cuda_gpus=1, min_gpu_mem_gb=1.0, skip_windows=True)
 @pytest.mark.parametrize("test_alias, cli_cfg", pytest_factory(TEST_CONFIGS_CLI_PARITY, unpack=False))
-def test_cli_configs(recwarn, clean_cli_env, cli_test_configs, request, test_alias, cli_cfg):
+def test_cli_configs(recwarn, clean_cli_env, cli_test_configs, request, tmp_path, monkeypatch, test_alias, cli_cfg):
+    monkeypatch.chdir(tmp_path)  # the Lightning configurations' logger writes relative to the working directory
     if cli_cfg.req_deterministic:
         request.getfixturevalue("make_deterministic")
     expected_warnings = CLI_EXPECTED_WARNS[(cli_cfg.cli_adapter, *cli_cfg.adapter_ctx)]

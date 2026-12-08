@@ -5,14 +5,12 @@ This module tests the updated analysis injection framework.
 
 from __future__ import annotations
 
-import tempfile
 import textwrap
-from pathlib import Path
 
 import pytest
 
 
-def test_framework():
+def test_framework(tmp_path):
     """Test the generalized analysis injection framework."""
     print("=" * 80)
     print("Testing Analysis Injection Framework Generalization")
@@ -20,9 +18,7 @@ def test_framework():
 
     # Step 1: Create a minimal config
     print("\n1. Creating test configuration...")
-    tmp_dir = Path(tempfile.gettempdir()) / "test_analysis_injection"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    cfg_path = tmp_dir / "test_config.yaml"
+    cfg_path = tmp_path / "test_config.yaml"
 
     cfg_text = textwrap.dedent(
         """
@@ -140,15 +136,13 @@ def test_framework():
     print("=" * 80)
 
 
-def test_orchestrator_access():
+def test_orchestrator_access(tmp_path):
     """Test that orchestrator supports key access for analysis point data."""
     print("=" * 80)
     print("Testing Orchestrator Key Access")
     print("=" * 80)
 
-    tmp_dir = Path(tempfile.gettempdir()) / "test_key_access"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    cfg_path = tmp_dir / "test_key_access_config.yaml"
+    cfg_path = tmp_path / "test_key_access_config.yaml"
 
     cfg_text = textwrap.dedent(
         """

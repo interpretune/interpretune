@@ -7,7 +7,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -35,6 +34,7 @@ from interpretune.runners.distributed import (
     step_per_tensor,
 )
 from interpretune.utils import _CT_AVAILABLE, _FTS_AVAILABLE, MisconfigurationException
+from tests.rank_launch import run_ranks
 from tests.runif import RunIf
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -709,7 +709,7 @@ def _launch(placement: str, out_dir: Path, *extra: str, devices: str = "", nproc
         cmd = [sys.executable, *worker]
     else:
         cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", str(nproc), *worker]
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
+    proc = run_ranks(cmd, env=env, timeout=900)
     assert proc.returncode == 0, f"{placement} run failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
 
 
@@ -1266,7 +1266,7 @@ def _launch_meta(checkpoint: Path, out_dir: Path, *extra: str) -> list[dict]:
     env["CUDA_VISIBLE_DEVICES"] = ""
     worker = [str(META_WORKER), "--checkpoint", str(checkpoint), "--out-dir", str(out_dir), *extra]
     cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", "2", *worker]
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
+    proc = run_ranks(cmd, env=env, timeout=900)
     assert proc.returncode == 0, f"meta-init run failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
     return [json.loads((out_dir / f"rank{rank}.json").read_text(encoding="utf-8")) for rank in range(2)]
 
@@ -1386,7 +1386,7 @@ def _launch_tp_bridge(checkpoint: Path, out_dir: Path, plan: dict, *extra: str) 
     worker = [str(TP_BRIDGE_WORKER), "--checkpoint", str(checkpoint), "--out-dir", str(out_dir)]
     worker += ["--tp-plan", json.dumps(plan), *extra]
     cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", "2", *worker]
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
+    proc = run_ranks(cmd, env=env, timeout=900)
     assert proc.returncode == 0, f"tp bridge run failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
     return [json.loads((out_dir / f"rank{rank}.json").read_text(encoding="utf-8")) for rank in range(2)]
 
@@ -1430,7 +1430,7 @@ def _launch_tp_hf(checkpoint, out_dir: Path, *extra: str) -> list[dict]:
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(REPO_ROOT), env.get("PYTHONPATH")) if p)
     worker = [str(TP_HF_WORKER), "--checkpoint", str(checkpoint), "--out-dir", str(out_dir), *extra]
     cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", "2", *worker]
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
+    proc = run_ranks(cmd, env=env, timeout=900)
     assert proc.returncode == 0, f"tp hf run failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
     return [json.loads((out_dir / f"rank{rank}.json").read_text(encoding="utf-8")) for rank in range(2)]
 
@@ -1545,7 +1545,7 @@ def test_two_rank_expert_tp_splits_each_declared_layout_like_one_process(tmp_pat
         env["PYTHONPATH"] = os.pathsep.join(p for p in (str(REPO_ROOT), env.get("PYTHONPATH")) if p)
         worker = [str(EXPERT_TP_WORKER), "--out-dir", str(out_dir), *extra]
         cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", "2", *worker]
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
+        proc = run_ranks(cmd, env=env, timeout=900)
         assert proc.returncode == 0, f"expert tp run failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
         return [json.loads((out_dir / f"rank{rank}.json").read_text(encoding="utf-8")) for rank in range(2)]
 
@@ -1714,7 +1714,7 @@ def test_two_rank_tp_nnsight_composition_default_plan_traces_like_one_process(ti
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(REPO_ROOT), env.get("PYTHONPATH")) if p)
     worker = [str(TP_NNSIGHT_WORKER), "--checkpoint", str(tiny_llama_nnsight_checkpoint), "--out-dir", str(out_dir)]
     cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", "2", *worker]
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
+    proc = run_ranks(cmd, env=env, timeout=900)
     assert proc.returncode == 0, f"tp nnsight run failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
     for rank in range(2):
         record = json.loads((out_dir / f"rank{rank}.json").read_text(encoding="utf-8"))
@@ -1777,7 +1777,7 @@ def launch_latent_worker(out_dir: Path, *extra: str, placement: str = "fsdp2", d
         cmd = [sys.executable, *worker]
     else:
         cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", "2", *worker]
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
+    proc = run_ranks(cmd, env=env, timeout=900)
     assert proc.returncode == 0, f"latent run failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
     ranks = 1 if placement == "single" else 2
     return [json.loads((out_dir / f"rank{rank}.json").read_text(encoding="utf-8")) for rank in range(ranks)]
@@ -1891,7 +1891,7 @@ def _launch_tp_ct(out_dir: Path, *extra: str) -> list[dict]:
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(REPO_ROOT), env.get("PYTHONPATH")) if p)
     worker = [str(TP_CT_WORKER), "--out-dir", str(out_dir), *extra]
     cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", "2", *worker]
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
+    proc = run_ranks(cmd, env=env, timeout=900)
     assert proc.returncode == 0, f"tp circuit-tracer run failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
     return [json.loads((out_dir / f"rank{rank}.json").read_text(encoding="utf-8")) for rank in range(2)]
 
@@ -1968,7 +1968,7 @@ def _launch_ct(plan: dict, out_dir: Path, meta: bool = False) -> list[dict]:
     env["CUDA_VISIBLE_DEVICES"] = ""
     worker = [str(CT_WORKER), "--plan", json.dumps(plan), "--out-dir", str(out_dir), *(["--meta"] if meta else [])]
     cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", "2", *worker]
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
+    proc = run_ranks(cmd, env=env, timeout=900)
     assert proc.returncode == 0, f"circuit-tracer run failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
     return [json.loads((out_dir / f"rank{rank}.json").read_text(encoding="utf-8")) for rank in range(2)]
 
@@ -2241,7 +2241,7 @@ def _launch_tp_analysis(out_dir: Path) -> list[dict]:
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(REPO_ROOT), env.get("PYTHONPATH")) if p)
     worker = [str(TP_ANALYSIS_WORKER), "--out-dir", str(out_dir)]
     cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", "2", *worker]
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
+    proc = run_ranks(cmd, env=env, timeout=600)
     assert proc.returncode == 0, f"tp analysis run failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
     return [json.loads((out_dir / f"rank{rank}.json").read_text(encoding="utf-8")) for rank in range(2)]
 
@@ -2307,7 +2307,7 @@ def _launch_ddp_analysis(
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(REPO_ROOT), env.get("PYTHONPATH")) if p)
     worker = [str(worker_path), "--out-dir", str(out_dir), *extra]
     cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", str(nproc), *worker]
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
+    proc = run_ranks(cmd, env=env, timeout=600)
     assert proc.returncode == 0, f"ddp analysis run failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
     return [json.loads((out_dir / f"rank{rank}.json").read_text(encoding="utf-8")) for rank in range(nproc)]
 

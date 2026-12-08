@@ -937,8 +937,8 @@ class CircuitTracerAdapter(CircuitTracerAttributeMixin):
     def initialize_graph_output_dir(self, core_log_dir: Path) -> None:
         """Initialize graph_output_dir based on configuration or default to core_log_dir/graph_data."""
         if not self.it_cfg.circuit_tracer_cfg.graph_output_dir:
+            # saving a graph creates the directory
             self.it_cfg.circuit_tracer_cfg.graph_output_dir = core_log_dir / "graph_data"
-            self.it_cfg.circuit_tracer_cfg.graph_output_dir.mkdir(parents=True, exist_ok=True)
 
     @classmethod
     def register_adapter_ctx(cls, adapter_ctx_registry: CompositionRegistry) -> None:

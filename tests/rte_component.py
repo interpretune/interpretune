@@ -72,6 +72,20 @@ def rte_component_source() -> Path:
     return Path(shutil.copytree(snapshot, root / "rte", ignore=shutil.ignore_patterns(*generated)))
 
 
+def publish_rte(cache_dir: Path) -> str:
+    """Publish the pinned ``speediedan/rte`` component, with its ``rte_boolq.py``, into ``cache_dir``; returns the
+    revision.
+
+    The cache is the ``components_cache`` fixture's, never the default one: a publish moves the repository's
+    ``refs/main``, so every later load on this machine would resolve the test's snapshot.
+    """
+    from interpretune.hub.components import local_publish
+
+    return local_publish(
+        rte_component_source(), "speediedan/rte", entrypoint_src=rte_entrypoint_src(), cache_dir=cache_dir
+    )
+
+
 def rte_component_tree(dest: Path) -> Path:
     """A component tree holding ``<dest>/rte``, copied from the warmed ``speediedan/rte`` snapshot; returns
     ``dest``.
@@ -116,5 +130,6 @@ def __getattr__(name: str):
 
 def __dir__() -> list[str]:
     return sorted(
-        set(_KNOWN) | {"rte_entrypoint_src", "rte_entrypoint_module", "rte_component_source", "rte_component_tree"}
+        set(_KNOWN)
+        | {"rte_entrypoint_src", "rte_entrypoint_module", "rte_component_source", "rte_component_tree", "publish_rte"}
     )

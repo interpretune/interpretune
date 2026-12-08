@@ -14,13 +14,13 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 import yaml
 
+from tests.rank_launch import run_ranks
 from tests.runif import RunIf
 
 pytest.importorskip(
@@ -33,30 +33,29 @@ LIMITS = {"max_epochs": 6, "limit_train_batches": 2, "limit_val_batches": 2}
 MIN_DELTA = 2.0
 
 
-def _publish_rte(monkeypatch) -> str:
+def _publish_rte(monkeypatch, components_cache) -> str:
     """The revision of a local publish of the pinned ``rte`` component, with its ``rte_boolq.py``.
 
     Every reference the run makes names this revision: a cache warmed at a pinned Hub revision (as CI's is) resolves an
     unrevisioned reference to the pin, which need not carry ``rte_ft``.
     """
-    from interpretune.hub.components import local_publish
-    from tests.rte_component import rte_component_source, rte_entrypoint_src
+    from tests.rte_component import publish_rte
 
     monkeypatch.setenv("IT_TRUST_REMOTE_CODE", "1")
-    return local_publish(rte_component_source(), "speediedan/rte", entrypoint_src=rte_entrypoint_src())
+    return publish_rte(components_cache)
 
 
 @pytest.fixture
-def rte_component(monkeypatch):
+def rte_component(monkeypatch, components_cache):
     """The published component's revision, for a run with no GPU visible."""
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
-    return _publish_rte(monkeypatch)
+    return _publish_rte(monkeypatch, components_cache)
 
 
 @pytest.fixture
-def rte_component_gpu(monkeypatch):
+def rte_component_gpu(monkeypatch, components_cache):
     """The published component's revision, for a run on the visible GPU."""
-    return _publish_rte(monkeypatch)
+    return _publish_rte(monkeypatch, components_cache)
 
 
 def _run_config(interface: str, revision: str, tmp_path: Path, record: Path) -> Path:
@@ -174,7 +173,7 @@ def _torchrun(revision: str, work: Path, cli: Path, meta_init_load: str | None) 
     # each rank imports `tests.*` (the recorder), which a subprocess finds only through PYTHONPATH
     repo_root = Path(__file__).resolve().parents[2]
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(repo_root), env.get("PYTHONPATH")) if p)
-    proc = subprocess.run(cmd, cwd=work, env=env, capture_output=True, text=True, timeout=1500)
+    proc = run_ranks(cmd, cwd=work, env=env, timeout=1500)
     assert proc.returncode == 0, f"torchrun failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
     return [json.loads((work / f"record_rank{rank}.json").read_text(encoding="utf-8")) for rank in range(2)]
 
@@ -268,7 +267,7 @@ def test_the_cli_runs_the_test_loop_under_torchrun_with_an_fsdp2_plan(
     args += ["--run_cfg.placement=fsdp2", "--run_cfg.fsdp_plan", json.dumps({"class:GPT2Block": {}})]
     cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", "2", "--no-python", *args]
     env = {k: v for k, v in os.environ.items() if k not in ("WORLD_SIZE", "RANK", "LOCAL_RANK")}
-    proc = subprocess.run(cmd, cwd=sharded, env=env, capture_output=True, text=True, timeout=1500)
+    proc = run_ranks(cmd, cwd=sharded, env=env, timeout=1500)
     assert proc.returncode == 0, f"torchrun failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
     metrics = _test_metrics(proc.stdout)
     assert metrics.keys() == expected.keys()

@@ -50,7 +50,6 @@ else:
 
 _TEST_ROOT = os.path.dirname(__file__)
 _PROJECT_ROOT = os.path.dirname(_TEST_ROOT)
-_TEMP_PATH = os.path.join(_PROJECT_ROOT, "test_temp")
 _PATH_DATASETS = os.path.join(_PROJECT_ROOT, "Datasets")
 
 # TODO: this setting `PYTHONPATH` may not be used by other envs like Conda for import packages
@@ -60,8 +59,5 @@ if _PROJECT_ROOT not in os.getenv("PYTHONPATH", ""):
 
 # generate a list of random seeds for each test
 RANDOM_PORTS = list(np.random.randint(12000, 19000, 1000))
-
-if not os.path.isdir(_TEMP_PATH):
-    os.mkdir(_TEMP_PATH)
 
 logging.basicConfig(level=logging.ERROR)

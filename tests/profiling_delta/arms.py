@@ -34,6 +34,7 @@ from torch import nn
 from torch.optim.optimizer import register_optimizer_step_post_hook
 
 from tests.profiling_delta.stats import StepRecorder, accelerator_type
+from tests.utils import process_temp_dir
 
 ARMS = ("it", "upstream")
 
@@ -489,7 +490,7 @@ def _trainer(steps: int, epochs: int = 1):
 
     accelerator = "cpu" if _device().type == "cpu" else "gpu"
     return Trainer(
-        default_root_dir=tempfile.mkdtemp(prefix="it_profdelta_l_"),
+        default_root_dir=process_temp_dir("it_profdelta_l_"),
         devices=1,
         accelerator=accelerator,
         max_epochs=epochs,

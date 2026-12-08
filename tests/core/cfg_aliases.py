@@ -4,8 +4,6 @@ from enum import auto
 from dataclasses import dataclass, field
 from typing import Iterable
 import math
-from pathlib import Path
-import tempfile
 
 import torch
 
@@ -34,7 +32,12 @@ from tests.base_defaults import BaseAugTest, BaseCfg, AnalysisBaseCfg
 from tests.parity_acceptance.cfg_aliases import parity_cli_cfgs, mod_initargs, CLI_TESTS
 from tests.parity_acceptance.test_it_tl import TLParityCfg
 from tests.parity_acceptance.test_it_cli import CLICfg
-from tests.utils import get_nested
+from tests.utils import get_nested, process_temp_dir
+
+
+def _prepared_dataset(name: str) -> str:
+    """Where a configuration that always prepares its own dataset saves it, for the life of this process."""
+    return str(process_temp_dir("it_test_datasets_") / name)
 
 
 nf4_bnb_config = {
@@ -86,7 +89,10 @@ class CoreCfgForcePrepare(BaseCfg):
     model_src_key: str | None = "cust"
     force_prepare_data: bool | None = True
     dm_override_cfg: dict | None = field(
-        default_factory=lambda: {"enable_datasets_cache": False, "dataset_path": "/tmp/force_prepare_tests_ds"}
+        default_factory=lambda: {
+            "enable_datasets_cache": False,
+            "dataset_path": _prepared_dataset("force_prepare_tests"),
+        }
     )
 
 
@@ -100,7 +106,7 @@ class TLMechInterpCfg(BaseCfg):
         default_factory=lambda: {
             "enable_datasets_cache": True,
             "tokenizer_kwargs": {"padding_side": "right", "model_input_names": ["input"]},
-            "dataset_path": str(Path(tempfile.gettempdir()) / "tl_cust_mi_force_prepare_ds"),
+            "dataset_path": _prepared_dataset("tl_cust_mi_force_prepare"),
         }
     )
 
@@ -710,7 +716,7 @@ class CoreSLNNsightGPT2Analysis(AnalysisBaseCfg):
     dm_override_cfg: dict | None = field(
         default_factory=lambda: {
             "enable_datasets_cache": True,
-            "dataset_path": str(Path(tempfile.gettempdir()) / "force_prepare_analysis_ns_ds"),
+            "dataset_path": _prepared_dataset("force_prepare_analysis_ns"),
             # NOTE: attention_mask MUST be in signature_columns.  Without it,
             # _remove_unused_columns strips the proper mask created during
             # tokenization.  DataCollatorWithPadding then synthesizes an
@@ -803,7 +809,7 @@ class CoreSLBridgeGPT2Analysis(AnalysisBaseCfg):
     dm_override_cfg: dict | None = field(
         default_factory=lambda: {
             "enable_datasets_cache": True,
-            "dataset_path": str(Path(tempfile.gettempdir()) / "force_prepare_analysis_br_ds"),
+            "dataset_path": _prepared_dataset("force_prepare_analysis_br"),
             # NOTE: TransformerBridge requires explicit attention_mask in the data pipeline.
             # Unlike HookedTransformer, which auto-creates an attention mask from
             # tokenizer.padding_side in ``input_to_embed()``, TransformerBridge passes

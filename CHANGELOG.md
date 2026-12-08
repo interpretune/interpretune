@@ -419,6 +419,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/). 
 
 ### Changed
 
+- Constructing a core module without `core_log_dir` no longer writes anything. It used to create `<system temp dir>/<experiment id>/` with an `interpretune.log`, which nothing removed. `log_to_file` now defaults to `None` (was `True`): the log file is written when `core_log_dir` is set, and `log_to_file=True` still writes it to the temporary directory without one. Outputs that default to the run's log directory (analysis datasets, profiler traces, memory statistics, attribution graphs) keep their paths and create the directory when they are written ([#1351](https://github.com/interpretune/interpretune/issues/1351)).
+
 - The `tune` extra requires `finetuning-scheduler >= 2.15.0`, the first release with the `TunableView` protocol, and the `conformance` extra now declares it too ([#760](https://github.com/interpretune/interpretune/issues/760)). Development and CI installs take finetuning-scheduler's main branch (2.16.0.dev0) by commit.
 
 - The circuit-tracer docs say which attribution regime serves which question: keep `freeze_attention` and `freeze_norms` at their frozen defaults for circuits and pruning, read a live graph as a diagnostic, and predict an edit's effect by attribution patching. They cite the measurements behind that: circuits pruned from a graph with patterns and norms live were less faithful in a pre-registered test, and attribution patching predicted interventions far better ([#1320](https://github.com/interpretune/interpretune/issues/1320)).

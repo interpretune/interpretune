@@ -1529,7 +1529,7 @@ class TestCacheManagerHubFunctionality:
         """Test that discover_hub_yaml_files returns early on an explicit trust opt-out."""
         from interpretune.analysis.ops.compiler.cache_manager import OpDefinitionsCacheManager
 
-        cache_manager = OpDefinitionsCacheManager(Path("/tmp/test_cache"))
+        cache_manager = OpDefinitionsCacheManager(tmp_path / "op_cache")
         monkeypatch.setenv("IT_TRUST_REMOTE_CODE", "0")
 
         with pytest.warns(match="deliberate opt-out from executing hub-resident code"):
@@ -1541,7 +1541,7 @@ class TestCacheManagerHubFunctionality:
         """Test that add_hub_yaml_files returns early on an explicit trust opt-out."""
         from interpretune.analysis.ops.compiler.cache_manager import OpDefinitionsCacheManager
 
-        cache_manager = OpDefinitionsCacheManager(Path("/tmp/test_cache"))
+        cache_manager = OpDefinitionsCacheManager(tmp_path / "op_cache")
         monkeypatch.setenv("IT_TRUST_REMOTE_CODE", "0")
 
         with pytest.warns(match="deliberate opt-out from executing hub-resident code"):
@@ -1583,7 +1583,7 @@ class TestCacheManagerHubFunctionality:
         hub_cache.mkdir()
         monkeypatch.delenv("IT_TRUST_REMOTE_CODE", raising=False)
 
-        cache_manager = OpDefinitionsCacheManager(Path("/tmp/test_cache"))
+        cache_manager = OpDefinitionsCacheManager(tmp_path / "op_cache")
 
         mock_repo = Mock()
         mock_repo.repo_id = "untrusted/repo"
@@ -1608,7 +1608,7 @@ class TestCacheManagerHubFunctionality:
         hub_cache = tmp_path / "hub_cache"
         hub_cache.mkdir()
 
-        cache_manager = OpDefinitionsCacheManager(Path("/tmp/test_cache"))
+        cache_manager = OpDefinitionsCacheManager(tmp_path / "op_cache")
 
         # Mock dataset repo (should be skipped)
         mock_dataset_repo = Mock()
@@ -1642,7 +1642,7 @@ class TestCacheManagerHubFunctionality:
         hub_cache = tmp_path / "hub_cache"
         hub_cache.mkdir()
 
-        cache_manager = OpDefinitionsCacheManager(Path("/tmp/test_cache"))
+        cache_manager = OpDefinitionsCacheManager(tmp_path / "op_cache")
 
         # Mock repo without revisions
         mock_repo = Mock()
@@ -1938,13 +1938,13 @@ class TestCacheFormatVersionCoversCompilerChanges:
             f"Update the pins in this test: version={CACHE_FORMAT_VERSION!r}, digests={actual}."
         )
 
-    def test_the_fingerprint_still_omits_the_compiler(self):
+    def test_the_fingerprint_still_omits_the_compiler(self, tmp_path):
         """Pin the premise.
 
         If the fingerprint ever grows to cover compiler source, the tripwire above is redundant and should be removed
         rather than left as unexplained ceremony.
         """
-        manager = OpDefinitionsCacheManager(Path("/tmp/it-cache-probe"))
+        manager = OpDefinitionsCacheManager(tmp_path)
         manager._yaml_files = [YamlFileInfo(Path("/tmp/a.yaml"), 1.0, "deadbeef")]
         manager._fingerprint = None
         first = manager.fingerprint

@@ -229,6 +229,7 @@ if _NEURONPEDIA_AVAILABLE:
                 change_log_path = log_dir / f"{slug}_qparam_changes_{dt}.log"
 
             try:
+                Path(change_log_path).parent.mkdir(parents=True, exist_ok=True)
                 with open(change_log_path, "a", encoding="utf-8") as f:
                     f.write(f"=== qParams changes logged at {datetime.datetime.now().isoformat()} ===\n")
                     for entry in log:

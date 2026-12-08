@@ -83,7 +83,7 @@ def _parse_accuracy(output: str) -> float | None:
     ("experiment_name", "benchmark_id", "benchmark_entry"),
     _get_benchmark_params(),
 )
-def test_benchmark(experiment_name, benchmark_id, benchmark_entry):
+def test_benchmark(experiment_name, benchmark_id, benchmark_entry, tmp_path):
     """Run a benchmark config and verify accuracy against expected."""
     expected = benchmark_entry.get("expected_accuracy")
     tolerance = benchmark_entry.get("tolerance", 0.02)
@@ -103,7 +103,7 @@ def test_benchmark(experiment_name, benchmark_id, benchmark_entry):
         cmd,
         capture_output=True,
         text=True,
-        cwd=str(REPO_ROOT),
+        cwd=tmp_path,  # the configurations write logs and checkpoints relative to the working directory
         timeout=benchmark_entry.get("timeout_s", 1800),
     )
 

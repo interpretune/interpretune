@@ -76,14 +76,23 @@ class MixinsConf(ITSerializableCfg):
 
 @dataclass(kw_only=True)
 class LoggingConf(ITSerializableCfg):
-    """Logging destinations and verbosity for a run."""
+    """Logging destinations and verbosity for a run.
+
+    Attributes:
+        core_log_dir: Where a core (non-framework) module writes a run's outputs. With it unset, constructing a module
+            writes nothing. The outputs that default to the run's log directory (analysis datasets, profiler traces,
+            memory statistics, attribution graphs) then go to ``<system temp dir>/<experiment id>``, which is created
+            when the first of them is written and is not removed.
+        log_to_file: Whether to write the interpretune log to a file. By default it is written when ``core_log_dir`` is
+            set. ``True`` also writes it to the temporary directory above when ``core_log_dir`` is unset.
+    """
 
     experiment_tag: str | None = "default"
     log_env_details: bool | None = True
     core_log_dir: StrOrPath | None = None
     logging_level: str | int = "INFO"
     log_to_stream: bool = True
-    log_to_file: bool = True
+    log_to_file: bool | None = None
 
 
 @dataclass(kw_only=True)

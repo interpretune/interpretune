@@ -25,14 +25,13 @@ from tests.core.rte_sparse_stub import EnforcementProbe, PhaseStartParams, Stage
 
 
 @pytest.fixture
-def rte_component(monkeypatch):
+def rte_component(monkeypatch, components_cache):
     """The pinned ``rte`` component, published locally with its ``rte_boolq.py``."""
-    from interpretune.hub.components import local_publish
-    from tests.rte_component import rte_component_source, rte_entrypoint_src
+    from tests.rte_component import publish_rte
 
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.setenv("IT_TRUST_REMOTE_CODE", "1")
-    return local_publish(rte_component_source(), "speediedan/rte", entrypoint_src=rte_entrypoint_src())
+    return publish_rte(components_cache)
 
 
 def test_the_chain_partition_holds_the_graph_items_out_of_training(rte_component):

@@ -138,7 +138,8 @@ class TestOpDefinitionsCacheManagerHub:
     def setup_method(self):
         """Set up test environment before each test."""
         self.temp_dir = Path(tempfile.mkdtemp())
-        self.cache_dir = Path(tempfile.mkdtemp())
+        self.cache_dir = self.temp_dir / "it_cache"
+        self.cache_dir.mkdir()
         self.hub_cache = self.temp_dir / "hub_cache"
 
     def teardown_method(self):

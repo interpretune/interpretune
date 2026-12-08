@@ -34,14 +34,13 @@ RUNS = ("core.addresses", "transformer_lens", "nnsight")
 
 
 @pytest.fixture
-def rte_component(monkeypatch):
+def rte_component(monkeypatch, components_cache):
     """The revision of a local publish of the pinned ``rte`` component, with its ``rte_boolq.py``."""
-    from interpretune.hub.components import local_publish
-    from tests.rte_component import rte_component_source, rte_entrypoint_src
+    from tests.rte_component import publish_rte
 
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.setenv("IT_TRUST_REMOTE_CODE", "1")
-    return local_publish(rte_component_source(), "speediedan/rte", entrypoint_src=rte_entrypoint_src())
+    return publish_rte(components_cache)
 
 
 def _run(run: str, revision: str, tmp_path: Path, monkeypatch) -> dict:

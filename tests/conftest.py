@@ -14,6 +14,7 @@ from __future__ import annotations
 # initially based on: https://bit.ly/3GDHDcI
 import os
 import gc
+import shutil
 import threading
 from collections import defaultdict, namedtuple
 from contextlib import contextmanager
@@ -1016,6 +1017,35 @@ def gen_experiment_cfg_sets(test_keys: Sequence[tuple[str, str, bool]], sess_pat
         subexp_cfg = EXPERIMENTS_BASE / f"{subexp}.yaml"
         exp_cfg_sets[(exp, subexp, debug_mode)] = (subexp_cfg, BASE_DEBUG_CONFIG) if debug_mode else (subexp_cfg,)
     return exp_cfg_sets
+
+
+@pytest.fixture(scope="session")
+def _components_cache_copy(tmp_path_factory) -> Path:
+    """A copy of the components cache this environment warmed, without earlier local publishes."""
+    from interpretune.hub import components
+
+    warmed, copy = Path(components.IT_COMPONENTS_HUB_CACHE), tmp_path_factory.mktemp("components_cache")
+    for repo in warmed.glob("models--*"):
+
+        def local_snapshots(folder, names):
+            return [n for n in names if Path(folder).name == "snapshots" and components.is_local_revision(n)]
+
+        target = copy / repo.name
+        shutil.copytree(repo, target, symlinks=True, ignore=local_snapshots)
+        for ref in (target / "refs").glob("*"):
+            if components.is_local_revision(ref.read_text(encoding="utf-8").strip()):
+                ref.unlink()  # it names a snapshot left out above
+    return copy
+
+
+@pytest.fixture
+def components_cache(_components_cache_copy, monkeypatch) -> Path:
+    """The components cache a test publishes into and resolves from, in this process and in its subprocesses."""
+    from interpretune.hub import components
+
+    monkeypatch.setattr(components, "IT_COMPONENTS_HUB_CACHE", _components_cache_copy)
+    monkeypatch.setenv("IT_COMPONENTS_HUB_CACHE", str(_components_cache_copy))
+    return _components_cache_copy
 
 
 @pytest.fixture(scope="function")

@@ -10,7 +10,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from copy import deepcopy
-from pathlib import Path
 from unittest.mock import patch, Mock
 import operator
 import os
@@ -475,7 +474,8 @@ class TestClassUtils:
         dt_stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         patched_dir_name = f"{IT_ANALYSIS_DUMP_DIR_NAME}_{dt_stamp}"
         monkeypatch.setattr("interpretune.utils.exceptions.IT_ANALYSIS_DUMP_DIR_NAME", patched_dir_name)
-        debug_dir = Path(tempfile.gettempdir()) / patched_dir_name
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        debug_dir = tmp_path / patched_dir_name
 
         # run under patches (no os.makedirs stub so real dir is created)
         with (
