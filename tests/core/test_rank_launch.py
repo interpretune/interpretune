@@ -68,6 +68,21 @@ def test_the_ranks_are_outside_the_launcher_s_process_group(tmp_path):
     assert len(groups) == 2 and all(rank != launcher for rank, launcher in groups)
 
 
+@two_ranks
+def test_a_launch_leaves_nothing_in_the_temporary_directory(tmp_path, monkeypatch):
+    """The launcher writes its log directory there and never removes it, so the launch is given its own."""
+    worker, shared = tmp_path / "worker.py", tmp_path / "shared"
+    worker.write_text("import tempfile; print('in', tempfile.gettempdir())", encoding="utf-8")
+    shared.mkdir()
+    monkeypatch.setenv("TMPDIR", str(shared))
+    monkeypatch.setattr("tempfile.tempdir", None)  # read again from the environment
+    cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", "2", str(worker)]
+    proc = run_ranks(cmd, timeout=120)
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    assert f"in {shared}" in proc.stdout
+    assert not list(shared.iterdir())
+
+
 def test_an_interrupted_launch_leaves_nothing_running(monkeypatch):
     started = []
 

@@ -42,9 +42,18 @@ def run_ranks(
     Raises:
         RanksTimedOut: The launch was still running after ``timeout`` seconds.
     """
-    # the handler this enables writes every thread's stack when the process receives SIGABRT
-    child_env = {**(os.environ if env is None else env), "PYTHONFAULTHANDLER": "1"}
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+    # ignore_cleanup_errors: Windows refuses to delete a file that a process just killed still holds
+    with (
+        tempfile.TemporaryFile() as out,
+        tempfile.TemporaryFile() as err,
+        tempfile.TemporaryDirectory(prefix="ranks_", ignore_cleanup_errors=True) as scratch,
+    ):
+        child_env = {
+            **(os.environ if env is None else env),
+            "PYTHONFAULTHANDLER": "1",  # its handler writes every thread's stack when the process receives SIGABRT
+            # the launcher makes a `torchelastic_*` log directory in the temporary directory and never removes it
+            **dict.fromkeys(("TMPDIR", "TEMP", "TMP"), scratch),
+        }
         proc = subprocess.Popen(cmd, env=child_env, cwd=cwd, stdout=out, stderr=err)
         try:
             proc.wait(timeout=timeout)
