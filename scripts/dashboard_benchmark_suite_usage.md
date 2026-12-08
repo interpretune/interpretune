@@ -186,6 +186,10 @@ Re-packaging reads that record, so `repo_heads` / `lineages` / `mode` keep descr
 run and the checkout doing the re-stamp is reported separately as `restamped_at_utc` and
 `restamp_repo_heads`.
 
+Once the package is written, a run removes the generated dashboards and export bundles of the legs it packaged
+(`run_root` in each leg's directory) and records their parity result in `measurement_record.json`, so re-packaging
+still reports it. A failed leg's directory is kept. Pass `--keep-run-dirs` to keep them all.
+
 ## Mode 5: Prompt-dimension scaling sweep
 
 **The default n-prompt sweep runs automatically inside `--mode full`** (Mode 3): Monology

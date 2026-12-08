@@ -423,6 +423,11 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/). 
 
 ### Changed
 
+- The dashboard pipeline removes a finished layer's intermediates ([#1353](https://github.com/interpretune/interpretune/issues/1353)): the runner's cached activations, batch JSON already converted to an export bundle, and the partial output the run archived for that layer. Pass `--keep-intermediates` to keep them. Outputs and unfinished layers are kept as before.
+  - The runner starts in `<run-root>/.runner_work/<run name>/layer_<n>`, not in the SAEDashboard checkout, where it left `cached_activations/` and dataset links.
+  - The default `run_root` reads `IT_NP_CACHE` when the configuration is built, not when the module is imported.
+  - The profiling script writes export bundles into its session, so `--cleanup-run-dirs` removes them. The benchmark suite removes the run directories of the legs it packaged; pass `--keep-run-dirs` to keep them.
+
 - The `tune` extra requires `finetuning-scheduler >= 2.15.0`, the first release with the `TunableView` protocol, and the `conformance` extra now declares it too ([#760](https://github.com/interpretune/interpretune/issues/760)). Development and CI installs take finetuning-scheduler's main branch (2.16.0.dev0) by commit.
 
 - The circuit-tracer docs say which attribution regime serves which question: keep `freeze_attention` and `freeze_norms` at their frozen defaults for circuits and pruning, read a live graph as a diagnostic, and predict an edit's effect by attribution patching. They cite the measurements behind that: circuits pruned from a graph with patterns and norms live were less faithful in a pre-registered test, and attribution patching predicted interventions far better ([#1320](https://github.com/interpretune/interpretune/issues/1320)).

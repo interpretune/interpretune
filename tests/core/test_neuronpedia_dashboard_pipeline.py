@@ -1426,8 +1426,9 @@ def test_layer_runner_command_uses_legacy_dataset_flag_for_detached_baseline_run
     materialized_dataset_path = dataset_flag.split("=", maxsplit=1)[1]
     assert materialized_dataset_path != str(legacy_dataset_dir)
 
-    alias_path = saedashboard_repo_root / materialized_dataset_path
+    alias_path = config.runner_work_dir(0) / materialized_dataset_path
     assert alias_path.exists() or alias_path.is_symlink()
+    assert not (saedashboard_repo_root / materialized_dataset_path).exists(), "nothing is left in the checkout"
 
 
 def test_parse_args_accepts_runner_shuffle_toggle() -> None:
@@ -4730,3 +4731,113 @@ def test_runner_memory_is_the_spawned_process_not_the_pipeline(tmp_path, caplog)
 def test_host_memory_before_any_runner_names_the_pipeline():
     snapshot = dashboard_pipeline._host_memory_snapshot()
     assert snapshot.startswith("pipeline_rss_gib=") and "runner_" not in snapshot
+
+
+class TestIntermediatesOfAFinishedLayer:
+    """A finished layer leaves its outputs; a failed one leaves everything a resume needs."""
+
+    @staticmethod
+    def _config(tmp_path: Path, **overrides) -> NeuronpediaDashboardPipelineConfig:
+        kwargs: dict = dict(
+            model_name="m",
+            model_layers=2,
+            sae_set="s",
+            neuronpedia_source_set_id="set",
+            neuronpedia_source_set_description="d",
+            creator_name="c",
+            release_id="r",
+            release_title="t",
+            release_url="https://example.com",
+            hf_weights_repo_id="org/repo",
+            hf_weights_path_template="layer_{layer}",
+            hook_point="hook_resid_post",
+            prompts_huggingface_dataset_path="org/data",
+            start_layer=0,
+            end_layer=0,
+            sae_path_template="layer_{layer}",
+            run_root=tmp_path / "runs",
+            export_root=tmp_path / "exports",
+            saedashboard_repo_root=tmp_path / "SAEDashboard",
+            neuronpedia_utils_root=tmp_path,
+            interpretune_env_file=None,
+            import_to_local_db=False,
+            runner_dashboard_output_format="legacy_json",
+        )
+        return NeuronpediaDashboardPipelineConfig(**(kwargs | overrides))
+
+    @staticmethod
+    def _run(config, monkeypatch, *, returncode: int = 0) -> Path:
+        """Run the pipeline with a runner that writes one batch, and cached activations to its working
+        directory."""
+        monkeypatch.setattr(dashboard_pipeline, "_build_generation_env", lambda _: {})
+        monkeypatch.setattr(dashboard_pipeline, "_monitor_process", lambda *args, **kwargs: returncode)
+        monkeypatch.setattr(dashboard_pipeline, "_log_runtime_diagnostics", lambda *args, **kwargs: None)
+        started_in: list[Path] = []
+
+        def popen(command, *, cwd, **kwargs):
+            started_in.append(Path(cwd))
+            (Path(cwd) / "cached_activations").mkdir()
+            (Path(cwd) / "cached_activations" / "acts.safetensors").write_bytes(b"x" * 64)
+            leaf = Path(next(c for c in command if c.startswith("--output-dir=")).split("=", 1)[1]) / "leaf"
+            leaf.mkdir(parents=True)
+            (leaf / "batch-0.json").write_text("{}", encoding="utf-8")
+            (leaf / dashboard_pipeline.RUN_SETTINGS_FILE).write_text("{}", encoding="utf-8")
+            return SimpleNamespace(pid=12345)
+
+        def convert(config, *, layer_num, output_dir, logger=None):
+            bundle = config.export_root / f"{layer_num}-bundle"
+            bundle.mkdir(parents=True, exist_ok=True)
+            return bundle
+
+        monkeypatch.setattr(dashboard_pipeline.subprocess, "Popen", popen)
+        monkeypatch.setattr(dashboard_pipeline, "convert_dashboard_output", convert)
+        dashboard_pipeline.run_dashboard_pipeline(config)
+        return started_in[0]
+
+    def test_converted_batches_and_cached_activations_go_and_the_bundle_stays(self, tmp_path, monkeypatch):
+        config = self._config(tmp_path)
+        started_in = self._run(config, monkeypatch)
+        assert started_in == config.runner_work_dir(0) and not started_in.exists()
+        assert config.run_directory not in started_in.parents, "a publish of the run uploads its whole directory"
+        assert [p.name for p in config.output_dir_for_layer(0).rglob("*") if p.is_file()] == [
+            dashboard_pipeline.RUN_SETTINGS_FILE
+        ]
+        assert (config.export_root / "0-bundle").is_dir()
+
+    def test_keep_intermediates_keeps_them(self, tmp_path, monkeypatch):
+        config = self._config(tmp_path, keep_intermediates=True)
+        assert (self._run(config, monkeypatch) / "cached_activations" / "acts.safetensors").is_file()
+        assert list(config.output_dir_for_layer(0).rglob("batch-0.json"))
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [{"runner_implementation": "legacy"}, {"runner_dashboard_output_format": "columnar"}],
+        ids=["legacy-generation-only", "columnar"],
+    )
+    def test_what_is_not_converted_is_the_output_and_stays(self, tmp_path, monkeypatch, overrides):
+        config = self._config(tmp_path, **overrides)
+        assert not self._run(config, monkeypatch).exists()
+        assert list(config.output_dir_for_layer(0).rglob("batch-0.json"))
+
+    def test_a_failed_layer_keeps_everything(self, tmp_path, monkeypatch):
+        config = self._config(tmp_path)
+        with pytest.raises(RuntimeError, match="generation failed"):
+            self._run(config, monkeypatch, returncode=1)
+        assert (config.runner_work_dir(0) / "cached_activations" / "acts.safetensors").is_file()
+        assert list(config.output_dir_for_layer(0).rglob("batch-0.json"))
+
+    @pytest.mark.parametrize("complete", [False, True])
+    def test_an_archived_layer_goes_only_if_it_was_partial(self, tmp_path, monkeypatch, complete):
+        """With ``--no-resume`` a complete layer is archived under the same name, and that one is an output."""
+        config = self._config(tmp_path, resume_from_existing_logs=False)
+        config.output_dir_for_layer(0).mkdir(parents=True)
+        (config.output_dir_for_layer(0) / "old").write_text("x", encoding="utf-8")
+        if complete:
+            config.existing_log_path.write_text("DONE layer=0 elapsed_seconds=1.0\n", encoding="utf-8")
+        self._run(config, monkeypatch)
+        assert bool(list(config.run_directory.glob("layer_0.partial.*/old"))) is complete
+
+    def test_the_default_run_root_follows_the_environment_at_construction(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("IT_NP_CACHE", str(tmp_path / "np"))
+        fields = {f.name: f for f in dataclasses.fields(NeuronpediaDashboardPipelineConfig)}
+        assert fields["run_root"].default_factory() == tmp_path / "np" / "dashboard_runs"

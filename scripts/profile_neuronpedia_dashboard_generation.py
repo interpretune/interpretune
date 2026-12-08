@@ -905,7 +905,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--cleanup-run-dirs",
         action="store_true",
-        help="Delete per-config dashboard run directories after metrics are captured.",
+        help="Delete per-config dashboard run directories, export bundles included, after metrics are captured.",
     )
     parser.add_argument(
         "--profile-import-stage",
@@ -1269,6 +1269,11 @@ def build_dashboard_command(
         "--skip-local-db-import",
         "--run-root",
         str(run_root),
+        # in the session, so --cleanup-run-dirs covers them
+        "--export-root",
+        str(run_root / "exports"),
+        # the import stage and the parity pass read the batch JSON after the run; --cleanup-run-dirs removes it
+        "--keep-intermediates",
     ]
     if pretokenized_dataset_path is not None:
         command.extend(["--prompts-pretokenized-dataset-path", str(pretokenized_dataset_path)])

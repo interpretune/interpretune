@@ -530,6 +530,7 @@ class TestFailedLegs:
         monkeypatch.setattr(suite, "check_converters_load", lambda args: None)
         monkeypatch.setattr(suite, "run_benchmark_legs", lambda *a: list(failed))
         monkeypatch.setattr(suite, "build_package", lambda *a: tmp_path)
+        monkeypatch.setattr(suite, "remove_run_dirs", lambda *a: None)
         argv = ["suite", "--scenarios", "rte", "--session-root", str(tmp_path / "s"), "--allow-failed-legs"]
         monkeypatch.setattr(sys, "argv", argv)
         assert suite.main() == status
@@ -538,6 +539,46 @@ class TestFailedLegs:
         text = dba.render_summary_markdown([], {}, manifest={"failed_legs": ["legacy_rte"]})
         assert "these legs failed and are absent below: legacy_rte" in text
         assert "Incomplete" not in dba.render_summary_markdown([], {}, manifest={"failed_legs": []})
+
+
+class TestRunDirsAfterPackaging:
+    """The generated dashboards go once the package is written, and a later re-stamp still reports their parity."""
+
+    def _run(self, tmp_path: Path, monkeypatch, *extra: str) -> Path:
+        root = tmp_path / "session"
+
+        def legs(args, source_root, run_tag):
+            for variant, label in (("det", "phase3-legacy-rte-r"), ("cur", "phase4-current-legacy-rte-r")):
+                leaf = _write_synthetic_leaf(source_root, variant, "20260101_000000", label)
+                _write_batch_jsons(leaf / "run_root", [[3, 4]])
+            failed = source_root / "failed" / "20260101_000000" / "leg" / "run_root"
+            failed.mkdir(parents=True)
+            return ["failed"]
+
+        monkeypatch.setattr(suite, "capture_lineage", lambda roots: ({"SD": "a", "SL": "b", "NP": "c", "IT": "d"}, []))
+        monkeypatch.setattr(suite, "check_converters_load", lambda args: None)
+        monkeypatch.setattr(suite, "run_benchmark_legs", legs)
+        argv = ["suite", "--scenarios", "rte", "--skip-notebook", "--allow-failed-legs"]
+        monkeypatch.setattr(
+            sys, "argv", [*argv, "--session-root", str(root), "--package-root", str(tmp_path / "p"), *extra]
+        )
+        suite.main()
+        return root
+
+    def test_packaged_legs_lose_their_run_dirs_and_a_failed_leg_keeps_its_own(self, tmp_path: Path, monkeypatch):
+        root = self._run(tmp_path, monkeypatch)
+        assert [p.parts[-4] for p in root.glob("*/*/*/run_root")] == ["failed"]
+        measured = json.loads((tmp_path / "p" / "extracted_data.json").read_text(encoding="utf-8"))["parities"]
+        assert measured["rte"]["total_feature_batches"] == 2
+        argv = ["suite", "--from-existing", str(root), "--package-root", str(tmp_path / "again"), "--skip-notebook"]
+        monkeypatch.setattr(sys, "argv", [*argv, "--allow-failed-legs"])
+        suite.main()
+        again = json.loads((tmp_path / "again" / "extracted_data.json").read_text(encoding="utf-8"))["parities"]
+        assert again == measured
+
+    def test_keep_run_dirs_keeps_them(self, tmp_path: Path, monkeypatch):
+        root = self._run(tmp_path, monkeypatch, "--keep-run-dirs")
+        assert len(list(root.glob("*/*/*/run_root"))) == 3
 
 
 class TestConverterPreflight:
