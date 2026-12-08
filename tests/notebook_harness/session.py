@@ -26,7 +26,8 @@ DebugSessionSurfacePreset = Literal["notebook_default", "parity_surface"]
 
 # shared config payloads live with the harness package; experiment-owned configs stay in the research tree
 CONFIG_DIR = Path(interpretune.harness.__file__).resolve().parent / "configs"
-MODEL_SPECS_PATH = CONFIG_DIR / "model_specs.yaml"
+# The example model specs the tests resolve live with the tests: the library bundles only a CPU entry.
+MODEL_SPECS_PATH = Path(__file__).resolve().parents[1] / "core" / "fixtures" / "model_specs.yaml"
 SESSION_SURFACE_PRESETS_PATH = CONFIG_DIR / "session_surface_presets.yaml"
 
 

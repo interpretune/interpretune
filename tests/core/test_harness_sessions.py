@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 import pytest
 
@@ -10,12 +11,34 @@ from interpretune.harness.sessions import (
     ExperimentDataModule,
     HubModelSpec,
     _hub_model_spec_registry,
+    _parse_model_specs,
     resolve_model_spec,
 )
 
+# The example entries these tests resolve, kept with the tests rather than in the specs bundled with the library.
+FIXTURE_SPECS = Path(__file__).parent / "fixtures" / "model_specs.yaml"
+
+
+def _fixture_registry() -> dict[tuple[str, str], HubModelSpec]:
+    import yaml
+
+    return _parse_model_specs(yaml.safe_load(FIXTURE_SPECS.read_text(encoding="utf-8")), str(FIXTURE_SPECS))
+
+
+def test_the_bundled_specs_hold_only_the_cpu_entry():
+    """Example models ship their own spec files, so a new example adds no library change."""
+    registry = _hub_model_spec_registry()
+    assert list(registry) == [("gpt2", "small")], (
+        "the bundled model_specs.yaml holds one CPU entry for core's own tests; an example's specs belong in its own "
+        f"file, passed as model_specs=. Found: {sorted(registry)}"
+    )
+    spec = registry[("gpt2", "small")]
+    assert (spec.model_name, spec.composition) == ("gpt2", ("core", "nnsight"))
+    assert spec.module_cls == "interpretune.harness.sessions.ReadoutModule"
+
 
 def test_known_spec_resolves_with_composition():
-    spec = resolve_model_spec("gemma3", "1b_it")
+    spec = resolve_model_spec("gemma3", "1b_it", model_specs=FIXTURE_SPECS)
     assert isinstance(spec, HubModelSpec)
     assert spec.model_name == "google/gemma-3-1b-it"
     assert spec.composition == ("core", "nnsight", "circuit_tracer")
@@ -27,8 +50,16 @@ def test_unknown_selection_refused_by_name():
         resolve_model_spec("nope", "nothing")
 
 
+def test_an_example_model_is_not_in_the_bundled_specs():
+    """A caller relying on the bundled example entries is refused, naming what the bundled file offers."""
+    with pytest.raises(ValueError, match=r"gemma3\.1b_it in the bundled model_specs\.yaml\. Supported: gpt2\.small$"):
+        resolve_model_spec("gemma3", "1b_it")
+
+
 def test_overrides_replace_base_values():
-    spec = resolve_model_spec("gemma3", "1b_it", model_name_override="org/other", use_chat_template_override=False)
+    spec = resolve_model_spec(
+        "gemma3", "1b_it", model_name_override="org/other", use_chat_template_override=False, model_specs=FIXTURE_SPECS
+    )
     assert spec.model_name == "org/other"
     assert spec.use_chat_template is False
     assert spec.transcoder_set == "mwhanna/gemma-scope-2-1b-it/transcoder_all/width_16k_l0_small_affine"
@@ -93,11 +124,9 @@ class TestSuppliedModelSpecs:
 
 
 def test_every_table_entry_carries_composition():
-    from interpretune.harness.sessions import _hub_model_spec_registry
-
-    registry = _hub_model_spec_registry()
-    assert len(registry) >= 8
-    for (family, variant), spec in registry.items():
+    fixture = _fixture_registry()
+    assert len(fixture) == 4  # the readout, gemma2, gemma3 and model-head entries the tests below rely on
+    for (family, variant), spec in {**_hub_model_spec_registry(), **fixture}.items():
         assert spec.composition, f"{family}.{variant} has no composition"
         assert all(isinstance(name, str) and name for name in spec.composition)
 
@@ -119,7 +148,7 @@ def test_experiment_datamodule_closure_over_base_gap():
 def test_build_session_body_composition_and_sections():
     from interpretune.harness.sessions import build_session_body, resolve_model_spec
 
-    spec = resolve_model_spec("gemma3", "1b_it")
+    spec = resolve_model_spec("gemma3", "1b_it", model_specs=FIXTURE_SPECS)
     body = build_session_body(spec, force_device="cuda", batch_size=8)
     assert body["reg_info"]["adapter_combinations"] == [["core", "nnsight", "circuit_tracer"]]
     assert body["module_cls"] == "interpretune.adapters.circuit_tracer.adapter.CircuitTracerModule"
@@ -148,7 +177,7 @@ def test_qwen_readout_session_loads_config_without_transcoders():
     from interpretune.config.loading import load_session_cfg
     from interpretune.harness.sessions import build_session_body
 
-    spec = resolve_model_spec("qwen3_5", "4b")
+    spec = resolve_model_spec("qwen3_5", "4b", model_specs=FIXTURE_SPECS)
     body = build_session_body(spec, force_device="cpu")
     cfg = load_session_cfg(body)
     assert not hasattr(cfg.module_cfg, "circuit_tracer_cfg")
@@ -159,7 +188,7 @@ def test_qwen_readout_session_loads_config_without_transcoders():
 
 @pytest.mark.parametrize(
     "spec",
-    sorted(_hub_model_spec_registry().values(), key=lambda s: (s.family, s.variant)),
+    sorted([*_hub_model_spec_registry().values(), *_fixture_registry().values()], key=lambda s: (s.family, s.variant)),
     ids=lambda s: f"{s.family}.{s.variant}",
 )
 def test_every_model_spec_composes_its_module_class(spec):
@@ -191,7 +220,25 @@ def test_readout_session_refuses_transcoder_options():
     from interpretune.harness.sessions import build_session_body
 
     with pytest.raises(ValueError, match="require a circuit_tracer"):
-        build_session_body(resolve_model_spec("qwen3_5", "4b"), max_feature_nodes=5)
+        build_session_body(resolve_model_spec("gpt2", "small"), max_feature_nodes=5)
+
+
+def test_the_bundled_cpu_spec_builds_a_session_that_runs(tmp_path):
+    """The default path end to end on CPU: the bundled spec builds a readout session whose model traces a prompt."""
+    from interpretune.harness.sessions import ReadoutModule, experiment_session
+
+    with experiment_session(tmp_path, "smoke", model_family="gpt2", model_variant="small", force_device="cpu") as (
+        _session,
+        module,
+        tokenizer,
+    ):
+        assert isinstance(module, ReadoutModule)
+        assert next(module.model.parameters()).dtype.is_floating_point
+        input_ids = tokenizer("The capital of France is", return_tensors="pt")["input_ids"]
+        with module.model.trace(input_ids):
+            logits = module.model.output.logits.save()
+        assert tuple(logits.shape) == (1, input_ids.shape[1], 50257)
+    assert (tmp_path / "smoke").is_dir()
 
 
 def test_preset_unknown_refused_by_name():

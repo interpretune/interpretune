@@ -5,7 +5,8 @@ tree; Hub-published experiments cannot reach it. This module carries the portabl
 half of that layer: resolving a model family/variant to its spec (model ids,
 transcoder set, Neuronpedia coordinates, adapter composition) from specs a caller
 supplies (a published experiment names its own file) or the bundled
-``harness/configs/model_specs.yaml``, a minimal datamodule for sessions whose
+``harness/configs/model_specs.yaml`` (one CPU entry, ``gpt2.small``, which
+core's own tests use; example models are not listed there), a minimal datamodule for sessions whose
 pipelines build their own batches, and public-API session assembly for the
 circuit-tracer/nnsight composition the concept-direction experiments run.
 """
@@ -137,7 +138,7 @@ def resolve_model_spec(
     ``model_specs`` names where the specs come from: a mapping in the spec file's schema (a top-level
     ``model_specs`` table), a local path to such a file, or a ``hub://<org>/<repo>@<revision>/<path>`` reference into
     a cached component, which is how a published experiment supplies the models it supports. Without it, the specs
-    bundled with interpretune are read.
+    bundled with interpretune are read, which hold only the CPU entry ``gpt2.small``.
     """
     registry, source = _model_spec_registry(model_specs)
     try:
