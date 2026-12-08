@@ -38,7 +38,11 @@ from its sidecar, relative to the treatment's own directory:
   1 (which keeps the span and only part of its complement), has no native translation yet and is refused;
 - ``reject``: the operand's span, removing ``fraction`` of it (``scale_factor`` is the native removal fraction);
 - ``patch``: the operand pair, exchanging its two coordinates;
-- ``clamp``: the operand's pseudoinverse coordinates bounded into ``[min, max]``.
+- ``clamp``: the operand's pseudoinverse coordinates bounded into ``[min, max]``;
+- ``low_rank_affine``: the operand's ``low_rank_map`` parts (``down``, ``up``, and any of ``bias``, ``mean`` and
+  ``scale``) read into a :class:`~interpretune.analysis.backends.interventions.LowRankMap`, which takes no dose. Its
+  stage's token scope is ``all`` or ``last``: a ``positions`` scope is translated as one operand row per position,
+  which a map has no axis for, so it is refused.
 
 The caller supplies each unit-targeted site's width (from the model's own configuration: the MLP hidden width for
 ``mlp.out.hook_in`` / ``hook_mlp_hidden_in``, the residual width for ``mlp.hook_out``), because the width is a
@@ -106,7 +110,7 @@ from typing import Any
 import torch
 
 from interpretune.analysis.backends.capabilities import FLOWS, FeatureTargetSupport, PositionScope
-from interpretune.analysis.backends.interventions import LATENT_SUBHOOK, InterventionSpec
+from interpretune.analysis.backends.interventions import LATENT_SUBHOOK, InterventionSpec, LowRankMap
 from interpretune.analysis.venngram.values import (
     _FEATURE_IDS,
     Statistic,
@@ -130,7 +134,7 @@ _DENSE_UNIT_OPS = {"add": 0.0, "scale": 1.0}
 _UNIT_OPS = frozenset(_DENSE_UNIT_OPS) | {"replace"}
 
 #: The whole-activation ops this path translates; each applies as the interpretune op of the same name.
-_ACTIVATION_OPS = frozenset({"add", "replace", "scale", "project", "reject", "patch", "clamp"})
+_ACTIVATION_OPS = frozenset({"add", "replace", "scale", "project", "reject", "patch", "clamp", "low_rank_affine"})
 
 #: Every treatment op this module translates (for at least one target kind).
 APPLIED_OPS = frozenset(_UNIT_OPS) | _ACTIVATION_OPS
@@ -251,6 +255,11 @@ def op_refusal(treatment: Any, stage: Any, op: Any, flow: str = "value") -> str 
             return "projecting onto a subspace has no native translation yet (a vector operand projects)"
         if op.params.get("fraction", 1.0) != 1.0:
             return "a `project` fraction below 1 has no native translation yet (fraction 1 projects)"
+    if op.op == "low_rank_affine" and (op.tokens or stage.tokens).kind == "positions":
+        return (
+            "a `positions` token scope is translated as one operand row per position, and a low-rank map has no axis"
+            " for one: scope the stage `all` or `last`"
+        )
     return None
 
 
@@ -749,6 +758,32 @@ def _operand(treatment: Any, name: str, width: int | None, where: str) -> torch.
     return tensor
 
 
+def _low_rank_map(treatment: Any, name: str, width: int | None, where: str) -> LowRankMap:
+    """A ``low_rank_map`` operand's parts as a :class:`LowRankMap`, or a refusal naming the operand.
+
+    venngram checks the parts' shapes against one another when it reads the treatment; what only reading the parts can
+    show (a sidecar that holds another shape or changed since it was referenced, a ``scale`` entry that is zero) is
+    refused here, before any spec is built.
+    """
+    from venngram.errors import AddressError
+
+    try:
+        parts = treatment.operands[name].load_parts(treatment.base_dir or ".")
+        lrm = LowRankMap(
+            **{
+                part: torch.tensor(values, dtype=torch.float32).reshape(shape)
+                for part, (values, shape) in parts.items()
+            }
+        )
+    except (AddressError, ValueError) as err:
+        raise MisconfigurationException(f"{where}: low-rank map operand `{name}`: {err}") from err
+    if width is not None and lrm.width != width:
+        raise MisconfigurationException(
+            f"{where}: low-rank map operand `{name}` maps a width of {lrm.width} but the site width is {width}"
+        )
+    return lrm
+
+
 def _member_specs(
     op: Any, values: Mapping[tuple[int, int], float], width: int, scope: PositionScope, where: str
 ) -> dict[int, InterventionSpec]:
@@ -777,6 +812,9 @@ def _member_specs(
 
 
 def _activation_spec(treatment: Any, op: Any, width: int | None, scope: PositionScope, where: str) -> InterventionSpec:
+    if op.op == "low_rank_affine":
+        lrm = _low_rank_map(treatment, op.operand, width, where)
+        return InterventionSpec(intervention_tensor=lrm, op=op.op, position_scope=scope)
     dose = op.value.dose if op.value is not None else 1.0
     tensor = torch.tensor(dose) if op.operand is None else _operand(treatment, op.operand, width, where)
     fields: dict[str, Any] = {}

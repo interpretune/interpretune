@@ -434,3 +434,157 @@ def test_position_scoped_treatment_repeats_its_operand_without_touching_other_po
     result = apply_intervention(torch.zeros(1, 4, 8192), spec, last_pos=3)
     assert result[0, 2, 7] == result[0, 0, 7] == 0.5
     assert torch.count_nonzero(result) == 2
+
+
+class TestALowRankAffineTreatment:
+    """A treatment naming ``low_rank_affine`` reads its ``low_rank_map`` operand into a ``LowRankMap`` (#1356)."""
+
+    SITE = "blocks.3.hook_resid_post"
+    D, R = 6, 3
+
+    @staticmethod
+    def _parts(lrm) -> dict:
+        return {part: {"values": t.flatten().tolist(), "shape": list(t.shape)} for part, t in lrm.parts().items()}
+
+    def _map(self, seed: int = 0, normalized: bool = True):
+        from interpretune.analysis.backends.interventions import LowRankMap
+
+        g = torch.Generator().manual_seed(seed)
+        parts = {"down": torch.randn(self.D, self.R, generator=g), "up": torch.randn(self.R, self.D, generator=g)}
+        parts["bias"] = torch.randn(self.D, generator=g)
+        if normalized:
+            parts["mean"] = torch.randn(self.D, generator=g)
+            parts["scale"] = 0.5 + torch.rand(self.D, generator=g)
+        return LowRankMap(**parts)
+
+    def _treatment(self, parts: dict, tokens="all"):
+        ops = [{"op": "low_rank_affine", "operand": "edit"}]
+        return _activation_treatment(ops, {"edit": {"low_rank_map": parts}}, site=self.SITE, tokens=tokens)
+
+    def _evaluate(self, case, *, drop_bias: bool = False) -> dict:
+        """A venngram op case evaluated through a treatment carrying its parts inline, in float64 for the
+        vectors."""
+        from interpretune.analysis.backends.interventions import apply_op
+
+        inputs = case.inputs
+        d, r = (int(size) for size in inputs["shape"])
+        shapes = {"down": [d, r], "up": [r, d], "bias": [d], "mean": [d], "scale": [d]}
+        parts = {
+            name: {"values": list(inputs[name]), "shape": shape}
+            for name, shape in shapes.items()
+            if name in inputs and not (drop_bias and name == "bias")
+        }
+        (spec,) = treatment_interventions(self._treatment(parts), site_widths={})[self.SITE]
+        x = torch.tensor(inputs["x"], dtype=torch.float64).reshape(1, d).requires_grad_()
+        y = apply_op(x, spec)
+        out = {"value": y.detach().reshape(-1).tolist()}
+        if "g" in inputs:
+            (grad_x,) = torch.autograd.grad(y, x, torch.tensor(inputs["g"], dtype=torch.float64).reshape(1, d))
+            out["grad_x"] = grad_x.reshape(-1).tolist()
+        return out
+
+    def test_venngrams_vectors_pass_through_the_treatment_path(self):
+        from venngram.ops import check_ops, op_cases
+
+        assert len(op_cases("low_rank_affine")) == 5
+        assert check_ops(self._evaluate, op="low_rank_affine") == []
+
+    def test_the_vectors_fail_a_treatment_that_loses_its_bias(self):
+        """Positive control: the check above can fail, so its empty list is agreement, not a check that never ran."""
+        from functools import partial
+
+        from venngram.ops import check_ops, op_cases
+
+        failures = check_ops(partial(self._evaluate, drop_bias=True), op="low_rank_affine")
+        with_bias = {case.name for case in op_cases("low_rank_affine") if "bias" in case.inputs}
+        assert with_bias and {failure.split(":")[0] for failure in failures} == with_bias
+
+    @pytest.mark.parametrize("tokens, scope", [("all", "all_positions"), ("last", "last_token")])
+    def test_it_applies_as_the_equivalent_spec(self, tokens, scope):
+        from interpretune.analysis.backends.interventions import InterventionSpec
+
+        lrm = self._map()
+        payload = treatment_interventions(
+            self._treatment(self._parts(lrm), tokens=tokens), site_widths={"hook_resid_post": self.D}
+        )
+        (spec,) = payload[self.SITE]
+        assert spec.op == "low_rank_affine" and spec.position_scope == scope and spec.scale_factor == 1.0
+        assert set(spec.intervention_tensor.parts()) == {"down", "up", "bias", "mean", "scale"}
+        direct = InterventionSpec(lrm, op="low_rank_affine", position_scope=scope)
+        value = torch.randn(2, 4, self.D, generator=torch.Generator().manual_seed(3))
+        expected = apply_intervention(value.clone(), direct, last_pos=3)
+        assert not torch.equal(expected, value)
+        assert torch.equal(apply_intervention(value.clone(), spec, last_pos=3), expected)
+
+    def test_optional_parts_stay_absent(self):
+        lrm = self._map(normalized=False)
+        (spec,) = treatment_interventions(self._treatment(self._parts(lrm)), site_widths={})[self.SITE]
+        assert set(spec.intervention_tensor.parts()) == {"down", "up", "bias"}
+
+    def _sidecar_treatment(self, tmp_path, tensors: dict, declared: dict | None = None):
+        import yaml
+        from venngram.operands import write_operands
+
+        sha = write_operands(
+            tmp_path / "edit.safetensors", {k: (t.flatten().tolist(), list(t.shape)) for k, t in tensors.items()}
+        )
+        parts = {
+            part: {
+                "file": "edit.safetensors",
+                "key": part,
+                "sha256": sha,
+                "shape": (declared or {}).get(part, list(t.shape)),
+            }
+            for part, t in tensors.items()
+        }
+        doc = {
+            **TREATMENT,
+            "operands": {"edit": {"basis": BASIS, "low_rank_map": parts}},
+            "stages": [{"site": self.SITE, "tokens": "all", "ops": [{"op": "low_rank_affine", "operand": "edit"}]}],
+        }
+        (tmp_path / "book.yaml").write_text(yaml.safe_dump(treatment_book(doc)), encoding="utf-8")
+        return load_treatment(tmp_path / "book.yaml").treatment
+
+    def test_a_sidecar_map_loads_relative_to_the_treatment(self, tmp_path):
+        from interpretune.analysis.backends.interventions import InterventionSpec
+
+        lrm = self._map()
+        (spec,) = treatment_interventions(self._sidecar_treatment(tmp_path, lrm.parts()), site_widths={})[self.SITE]
+        value = torch.randn(2, 4, self.D, generator=torch.Generator().manual_seed(5))
+        direct = InterventionSpec(lrm, op="low_rank_affine", position_scope="all_positions")
+        assert torch.equal(
+            apply_intervention(value.clone(), spec, last_pos=3), apply_intervention(value.clone(), direct, last_pos=3)
+        )
+
+    def test_a_map_of_another_width_than_the_site_is_refused_by_name(self):
+        treatment = self._treatment(self._parts(self._map()))
+        with pytest.raises(MisconfigurationException, match="operand `edit` maps a width of 6 but the site width is 8"):
+            treatment_interventions(treatment, site_widths={"hook_resid_post": 8})
+
+    def test_a_part_its_sidecar_holds_in_another_shape_is_refused_by_name(self, tmp_path):
+        parts = self._map().parts()
+        parts["down"] = parts["down"].reshape(self.R, self.D)  # stored transposed, declared as down's (d, r)
+        treatment = self._sidecar_treatment(tmp_path, parts, declared={"down": [self.D, self.R]})
+        with pytest.raises(MisconfigurationException, match=r"low-rank map operand `edit`: operand `down` declares"):
+            treatment_interventions(treatment, site_widths={})
+
+    def test_a_scale_its_sidecar_holds_a_zero_in_is_refused_by_name(self, tmp_path):
+        parts = self._map().parts()
+        parts["scale"] = parts["scale"].clone()
+        parts["scale"][2] = 0.0
+        treatment = self._sidecar_treatment(tmp_path, parts)
+        with pytest.raises(MisconfigurationException, match=r"low-rank map operand `edit`: .*finite and not zero"):
+            treatment_interventions(treatment, site_widths={})
+
+    def test_parts_of_disagreeing_shapes_are_refused_by_name_when_the_book_is_read(self):
+        from venngram.errors import AddressError
+
+        parts = self._parts(self._map())
+        parts["bias"] = {"values": [0.0] * self.R, "shape": [self.R]}
+        with pytest.raises(AddressError, match=r"operand `edit`: a low-rank map's shapes are `down` \[d, r\]"):
+            self._treatment(parts)
+
+    def test_a_positions_scope_is_refused_by_name(self):
+        treatment = self._treatment(self._parts(self._map()), tokens={"positions": [1, 3]})
+        with pytest.raises(MisconfigurationException, match="a low-rank map has no axis for one"):
+            treatment_interventions(treatment, site_widths={})

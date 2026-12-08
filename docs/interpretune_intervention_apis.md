@@ -795,8 +795,11 @@ What each core op preserves and what it moves, in one place:
   scale $s$ (each of $d$ entries; an absent bias or mean is zero and an absent scale one), so a zero up factor and no
   bias is the identity. It takes no `scale_factor`, `unit_indices` or `positions` list, and a backend payload's map
   must span the hook's last axis. Its trainable form is [an edit that depends on its
-  input](tuning_interventions.md#an-edit-that-depends-on-its-input). A treatment naming it is still refused, since the
-  treatment translation does not yet read a map's parts into a `LowRankMap`.
+  input](tuning_interventions.md#an-edit-that-depends-on-its-input). A treatment carries the map as a `low_rank_map`
+  operand (`{basis, low_rank_map: {down, up, bias, mean, scale}}`, each part inline `values` with its `shape` or a
+  sidecar `{file, key, sha256, shape}`), which `treatment_interventions` reads into a `LowRankMap` and `export_book`
+  writes back. Its stage's token scope is `all` or `last`: a `positions` scope is translated as one operand row per
+  position, which a map has no axis for, so `op_refusal` refuses it.
 
 > **The pair and the model must share a residual basis, and TransformerLens weight processing changes it.**
 > A `TransformerBridge` with `enable_compatibility_mode()` folds LayerNorm and centers weights by default, which

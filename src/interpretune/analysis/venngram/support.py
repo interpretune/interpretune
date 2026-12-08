@@ -9,7 +9,10 @@ backend already publishes, never restated by hand:
 
 - **ops** from :class:`~interpretune.analysis.backends.capabilities.InterventionSupport`'s ops, intersected
   with the ops this integration's apply path implements (:data:`~interpretune.analysis.venngram.apply.APPLIED_OPS`:
-  every core venngram op). The record's op names are venngram's op names.
+  every core venngram op on activation values, ``low_rank_affine`` included, but ``replace_with_error``, which a
+  spliced latent model applies, and the path ops ``stop`` and ``route``). The record's op names are venngram's op
+  names. A record declares ops and token scopes separately, so the one pairing the apply path cannot translate, a
+  ``low_rank_affine`` stage scoped to ``positions``, is refused by :func:`require_supported` through ``op_refusal``.
 - **token scopes** from the same record's position scopes: ``last_token`` is venngram's ``last``,
   ``all_positions`` its ``all`` and ``positions`` its ``positions``. The remaining scopes (``prompt``,
   ``generated``, ``slice``) have no interpretune spelling yet and are not declared.
