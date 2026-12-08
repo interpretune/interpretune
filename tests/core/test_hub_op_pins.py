@@ -206,7 +206,8 @@ class TestPinsBelongToAPinSet:
         cache = tmp_path / "cache"
         old = pins_dir(cache) / "models--u--r.json"
         old.parent.mkdir(parents=True)
-        old.write_text(json.dumps({"repo_id": "u/r", "commit": PINNED_SHA, "requested_revision": "v1"}))
+        record = {"repo_id": "u/r", "commit": PINNED_SHA, "requested_revision": "v1"}
+        old.write_text(json.dumps(record), encoding="utf-8")
         assert read_pin("u/r", cache_root=cache)["commit"] == PINNED_SHA
         assert list_pins(cache_root=cache)["u/r"]["commit"] == PINNED_SHA
         assert clear_pin("u/r", cache_root=cache) is True
