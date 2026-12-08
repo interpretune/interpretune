@@ -13,7 +13,10 @@ site under one token scope share a stage, so the exported treatment applies in t
 - ``scale``: a scalar is a ``dose``; a vector is a unit set with a ``doses`` table, the units it does not leave alone,
   since venngram's ``scale`` takes no operand;
 - ``project``, ``reject``, ``patch``, ``clamp``: an operand, with ``scale_factor`` as ``reject``'s ``fraction`` and
-  the clamp bounds as ``min`` and ``max``.
+  the clamp bounds as ``min`` and ``max``;
+- ``low_rank_affine``: its :class:`~interpretune.analysis.backends.interventions.LowRankMap` as a ``low_rank_map``
+  operand, each part (``down``, ``up``, and any of ``bias``, ``mean`` and ``scale``) written inline up to venngram's
+  limit, or in the sidecar under the key ``<operand>.<part>``.
 
 A vector ``add`` is an operand unless its site is one of ``unit_sites``, whose coordinates are units: there it is a
 unit set with a ``doses`` table, the form a treatment's unit doses take. A mode that ignores ``scale_factor`` or
@@ -26,6 +29,8 @@ unit set with a ``doses`` table, the form a treatment's unit doses take. A mode 
 - what no op parameter carries: a ``scale_factor`` other than 1 on ``project`` or ``patch``, a ``reject`` fraction
   outside the closed unit interval, ``use_intervention_tensor_as_basis=False``, a ``clamp`` with no bound;
 - an operand with no ``basis`` given, since two bases are not interchangeable and venngram assumes none;
+- a ``low_rank_affine`` spec that venngram's op cannot carry: a ``scale_factor`` other than 1, ``unit_indices``, or a
+  tensor operand where a map belongs;
 - an operand too large to write inline with no ``sidecar_dir`` to write it to;
 - anything :func:`~interpretune.analysis.venngram.apply.op_refusal` would refuse on the way back in, so every exported
   treatment applies again through :func:`~interpretune.analysis.venngram.apply.treatment_interventions`.
@@ -45,7 +50,9 @@ import torch
 from interpretune.analysis.backends.capabilities import PositionScope
 from interpretune.analysis.backends.interventions import (
     InterventionSpec,
+    LowRankMap,
     _coerce_shared_intervention_specs,
+    _low_rank_operand,
     normalize_op,
     normalize_position_scope,
 )
@@ -57,7 +64,8 @@ from interpretune.utils import MisconfigurationException
 _TOKENS = {PositionScope.ALL_POSITIONS: "all", PositionScope.LAST_TOKEN: "last"}
 
 #: The operand ranks each operand-bearing op has a kind for: a vector, or a stack of them on a leading axis. An op
-#: outside this table (``replace_with_error``, an op a collection registers) has no writer here and is refused.
+#: outside this table, ``scale`` and ``low_rank_affine`` (``replace_with_error``, an op a collection registers) has no
+#: writer here and is refused.
 _OPERAND_RANKS = {
     "add": (1,),
     "replace": (1,),
@@ -66,6 +74,9 @@ _OPERAND_RANKS = {
     "patch": (2,),
     "clamp": (1, 2),
 }
+
+#: The ops a spec may be written as.
+_WRITTEN_OPS = frozenset({"scale", "low_rank_affine", *_OPERAND_RANKS})
 
 _NOT_SET_NAME = re.compile(r"[^A-Za-z0-9_-]")
 
@@ -77,8 +88,25 @@ class _BookWriter:
         self.basis = basis
         self.unit_sites = unit_sites
         self.sets: dict[str, dict[str, Any]] = {}
-        self.operands: dict[str, torch.Tensor] = {}
+        self.operands: dict[str, torch.Tensor | LowRankMap] = {}
         self.stages: list[dict[str, Any]] = []
+
+    def _require_basis(self, where: str) -> None:
+        if self.basis is None:
+            raise MisconfigurationException(
+                f"{where}: an operand must declare the basis it is written in, and none is assumed; pass `basis`"
+            )
+
+    def _low_rank_op(self, spec: InterventionSpec, where: str) -> dict[str, Any]:
+        """A ``low_rank_affine`` op, its map written as a ``low_rank_map`` operand."""
+        try:
+            lrm = _low_rank_operand(spec, spec.intervention_tensor)
+        except ValueError as err:
+            raise MisconfigurationException(f"{where}: {err}") from err
+        self._require_basis(where)
+        name = f"operand_{len(self.operands)}"
+        self.operands[name] = lrm
+        return {"op": "low_rank_affine", "operand": name}
 
     def _operand(self, tensor: torch.Tensor, op: str, where: str) -> str:
         if tensor.ndim not in _OPERAND_RANKS[op]:
@@ -88,10 +116,7 @@ class _BookWriter:
             )
         if op == "patch" and tensor.shape[0] != 2:
             raise MisconfigurationException(f"{where}: `patch` needs a pair, not a shape {tuple(tensor.shape)} stack")
-        if self.basis is None:
-            raise MisconfigurationException(
-                f"{where}: an operand must declare the basis it is written in, and none is assumed; pass `basis`"
-            )
+        self._require_basis(where)
         name = f"operand_{len(self.operands)}"
         self.operands[name] = tensor
         return name
@@ -196,22 +221,26 @@ class _BookWriter:
         scope = normalize_position_scope(spec.position_scope)
         if scope not in _TOKENS:
             raise MisconfigurationException(f"{where}: position scope `{scope.value}` has no venngram token scope")
-        tensor = torch.as_tensor(spec.intervention_tensor).detach().cpu().float()
-        if tensor.numel() == 0:
-            raise MisconfigurationException(f"{where}: an empty tensor has nothing to write")
-        stage_site = f"blocks.{layer}.{site}"
-        if spec.unit_indices is not None:
-            op, stage_site = self._selected_op(spec, tensor, site, layer, where), site
-        elif name in ("add", "scale"):
-            op, stage_site = self._scale_or_add(spec, tensor, site, layer, where)
-        elif name == "replace":
-            op = self._replace_op(tensor, where)
-        elif name in _OPERAND_RANKS:
-            op = self._span_op(spec, tensor, where)
-        else:
+        # refused before the operand is read, which for an op without a writer may not be a tensor
+        if name not in _WRITTEN_OPS:
             raise MisconfigurationException(
-                f"{where}: op `{name}` has no writer here (written: {sorted({'scale', *_OPERAND_RANKS})})"
+                f"{where}: op `{name}` has no writer here (written: {sorted(_WRITTEN_OPS)})"
             )
+        stage_site = f"blocks.{layer}.{site}"
+        if name == "low_rank_affine":  # its operand is a map of several tensors, not one
+            op = self._low_rank_op(spec, where)
+        else:
+            tensor = torch.as_tensor(spec.intervention_tensor).detach().cpu().float()
+            if tensor.numel() == 0:
+                raise MisconfigurationException(f"{where}: an empty tensor has nothing to write")
+            if spec.unit_indices is not None:
+                op, stage_site = self._selected_op(spec, tensor, site, layer, where), site
+            elif name in ("add", "scale"):
+                op, stage_site = self._scale_or_add(spec, tensor, site, layer, where)
+            elif name == "replace":
+                op = self._replace_op(tensor, where)
+            else:
+                op = self._span_op(spec, tensor, where)
         tokens = _TOKENS[scope]
         if self.stages and (self.stages[-1]["site"], self.stages[-1]["tokens"]) == (stage_site, tokens):
             self.stages[-1]["ops"].append(op)
@@ -219,27 +248,41 @@ class _BookWriter:
             self.stages.append({"site": stage_site, "tokens": tokens, "ops": [op]})
 
     def operand_documents(self, name: str, sidecar_dir: str | Path | None) -> dict[str, dict[str, Any]]:
-        """Each operand's document: inline up to venngram's limit, in a sidecar beside the book above it."""
+        """Each operand's document: inline up to venngram's limit, in a sidecar beside the book above it.
+
+        A low-rank map's parts are placed one by one, each under the key ``<operand>.<part>`` in the sidecar.
+        """
         operands = _require("venngram.operands")
-        docs: dict[str, dict[str, Any]] = {}
         sidecar: dict[str, tuple[list[float], list[int]]] = {}
-        for key, tensor in self.operands.items():
-            values, shape = tensor.flatten().tolist(), list(tensor.shape)
+        in_sidecar: dict[str, dict[str, Any]] = {}  # each sidecar tensor's document, by its key, completed once written
+
+        def tensor_document(key: str, tensor: torch.Tensor) -> dict[str, Any]:
+            values, shape = tensor.detach().cpu().float().flatten().tolist(), list(tensor.shape)
             if len(values) <= operands.INLINE_LIMIT:
-                docs[key] = {"values": values, "shape": shape, "basis": self.basis}
-            elif sidecar_dir is None:
+                return {"values": values, "shape": shape}
+            if sidecar_dir is None:
                 raise MisconfigurationException(
                     f"`{key}` has {len(values)} values, above venngram's inline limit of {operands.INLINE_LIMIT};"
                     " pass `sidecar_dir` to write it to a sidecar"
                 )
+            sidecar[key] = (values, shape)
+            in_sidecar[key] = {"key": key, "shape": shape}
+            return in_sidecar[key]
+
+        docs: dict[str, dict[str, Any]] = {}
+        for key, operand in self.operands.items():
+            if isinstance(operand, LowRankMap):
+                parts = {part: tensor_document(f"{key}.{part}", t) for part, t in operand.parts().items()}
+                docs[key] = {"basis": self.basis, "low_rank_map": parts}
             else:
-                sidecar[key] = (values, shape)
+                docs[key] = tensor_document(key, operand)
+                docs[key]["basis"] = self.basis
         if sidecar:
             filename = f"{name}.operands.safetensors"
             sha256 = operands.write_operands(Path(str(sidecar_dir)) / filename, sidecar)
-            for key, (_, shape) in sidecar.items():
-                docs[key] = {"file": filename, "key": key, "sha256": sha256, "shape": shape, "basis": self.basis}
-        return {key: docs[key] for key in self.operands}
+            for doc in in_sidecar.values():
+                doc.update(file=filename, sha256=sha256)
+        return docs
 
 
 def export_book(

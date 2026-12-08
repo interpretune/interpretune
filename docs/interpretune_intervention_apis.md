@@ -8,10 +8,11 @@ ablation, steering, and trainable interventions such as distributed alignment se
 are all interventions on a model's internal variables.
 
 - **Ops** are names in venngram's op registry (`venngram.ops`), and that registry is federated: it starts from the
-  core ops (`replace`, `add`, `scale`, `project`, `reject`, `patch`, `clamp` and `replace_with_error`), but you are
-  not limited to them. Define your own op, register it in code, or publish it in a Hub op collection for others to
-  use, and it is applied exactly as a core op is ([intervention ops](#intervention-ops)). Sharing ops this way is how
-  one experiment's technique becomes the next one's starting point. Each core op's meaning is defined once, below.
+  core ops (`replace`, `add`, `scale`, `project`, `reject`, `patch`, `clamp`, `replace_with_error` and
+  `low_rank_affine`), but you are not limited to them. Define your own op, register it in code, or publish it in a
+  Hub op collection for others to use, and it is applied exactly as a core op is ([intervention ops](#intervention-ops)).
+  Sharing ops this way is how one experiment's technique becomes the next one's starting point. Each core op's meaning
+  is defined once, below.
 - **Targets** are the whole activation, a set of its units, a latent model's features (venngram's `targets`), or a
   parameter tensor or its units ([parameter targets](#parameter-targets)). A subset of
   an attribution graph, distilled in one context and applied in another, is a planned target too
@@ -28,7 +29,7 @@ Kinds of intervention differ in the op and in **where the op's operand comes fro
 | --- | --- | --- |
 | a constant or a dose | zero ablation, a fixed steering dose, a per-unit gain | none |
 | computed from the model or the store | a concept direction, a J-lens patch pair, another run's activation (activation patching) | none |
-| trainable parameters | a learned steering vector (`add`), a learned per-unit gain (`scale`) | `intervention:<name>` |
+| trainable parameters | a learned steering vector (`add`), a learned per-unit gain (`scale`), a learned low-rank edit (`low_rank_affine`) | `intervention:<name>` |
 | a latent model's output | an SAE or transcoder spliced in (`replace` or `replace_with_error` with the reconstruction) | `latent:<name>` |
 
 The first two rows are applied by the analysis ops on this page. The last two carry parameters a schedule can tune, so
@@ -748,8 +749,8 @@ to the last token still reaches them.
 
 An intervention applies an op, and an op is a name in venngram's federated registry (`venngram.ops.OPS`), applied
 through the executor registered for that name in `interpretune.analysis.backends.ops`. `InterventionSpec.op` names it,
-the payload key is `op`, and the shorthand field is `intervention_op`. The core ops are `replace`, `add`, `project`, `patch`, `reject`, `clamp`, `scale`
-and `replace_with_error`, registered from the shared op math, and a backend whose hook computes its edit during the
+the payload key is `op`, and the shorthand field is `intervention_op`. The core ops are `replace`, `add`, `project`, `patch`, `reject`, `clamp`, `scale`,
+`replace_with_error` and `low_rank_affine`, registered from the shared op math, and a backend whose hook computes its edit during the
 pass (both bundled model backends) declares every registered op, including one registered after it was built. A user
 registers another op with venngram's `register_op` and its executor with `register_executor(name, fn)`, where
 `fn(region, operand, spec)` returns the edited region; a hub op collection can carry one as a tensor op (see
@@ -788,6 +789,17 @@ What each core op preserves and what it moves, in one place:
   stops the gradient: the forward value is $x$, and the gradient reaches $o$ rather than $x$. It is the straight-through
   substitution a spliced latent model trains with ([latent models](tuning_latent_models.md)); in an analysis pass,
   where nothing differentiates, it is the identity.
+- `low_rank_affine`: preserves nothing in general: it moves each position's activation $x$ by an amount computed from
+  $x$ itself, $x + s \odot ((((x - m) \oslash s) A) B) + b$. Its operand is a `LowRankMap`, venngram's `low_rank_map`
+  kind: a down factor $A$ ($d \times r$), an up factor $B$ ($r \times d$), and an optional bias $b$, mean $m$ and
+  scale $s$ (each of $d$ entries; an absent bias or mean is zero and an absent scale one), so a zero up factor and no
+  bias is the identity. It takes no `scale_factor`, `unit_indices` or `positions` list, and a backend payload's map
+  must span the hook's last axis. Its trainable form is [an edit that depends on its
+  input](tuning_interventions.md#an-edit-that-depends-on-its-input). A treatment carries the map as a `low_rank_map`
+  operand (`{basis, low_rank_map: {down, up, bias, mean, scale}}`, each part inline `values` with its `shape` or a
+  sidecar `{file, key, sha256, shape}`), which `treatment_interventions` reads into a `LowRankMap` and `export_book`
+  writes back. Its stage's token scope is `all` or `last`: a `positions` scope is translated as one operand row per
+  position, which a map has no axis for, so `op_refusal` refuses it.
 
 > **The pair and the model must share a residual basis, and TransformerLens weight processing changes it.**
 > A `TransformerBridge` with `enable_compatibility_mode()` folds LayerNorm and centers weights by default, which

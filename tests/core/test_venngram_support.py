@@ -49,8 +49,10 @@ def _support(capture=True):
 class TestDerivedSupport:
     def test_scopes_and_ops_come_from_the_backend_record(self):
         support = _support()
-        # every core venngram op has a native mode now, `scale` included
-        assert support.ops == frozenset({"add", "replace", "scale", "project", "reject", "patch", "clamp"})
+        # every core venngram op on activation values has a native mode now, `scale` and `low_rank_affine` included
+        assert support.ops == frozenset(
+            {"add", "replace", "scale", "project", "reject", "patch", "clamp", "low_rank_affine"}
+        )
         assert support.tokens == frozenset({"all", "last", "positions"})
         assert support.targets == frozenset({"units", "activation"}) and support.values == frozenset(
             {"dose", "doses", "from"}
@@ -166,9 +168,9 @@ class TestCheckTreatment:
         assert report.ok, [(d.path, d.error, dict(d.refusals)) for d in report.documents]
 
 
-def test_a_pass_bound_stage_and_the_low_rank_affine_op_are_refused_until_they_are_applied():
+def test_a_pass_bound_stage_is_refused_until_it_is_applied():
     support = _support(capture=False)
-    assert support.passes is False and "low_rank_affine" not in support.ops
+    assert support.passes is False
     assert "passes" not in support_mapping(support)["sections"]["treatments"]
 
     ops = [{"op": "add", "target": {"set": "chess"}, "value": {"dose": 1.0}}]
@@ -176,12 +178,31 @@ def test_a_pass_bound_stage_and_the_low_rank_affine_op_are_refused_until_they_ar
     with pytest.raises(MisconfigurationException, match="pass 3 of layers .*does not bind a stage"):
         require_supported(bound, support)
 
+
+def _low_rank_treatment(tokens="last", basis="jlens_folded"):
     factors = {"down": {"values": [1.0, 0.0], "shape": [2, 1]}, "up": {"values": [0.0, 1.0], "shape": [1, 2]}}
-    edit = _treatment(
-        operands={"edit": {"basis": "jlens_folded", "low_rank_map": factors}},
+    return _treatment(
+        operands={"edit": {"basis": basis, "low_rank_map": factors}},
         site="blocks.3.hook_resid_pre",
-        tokens="last",
+        tokens=tokens,
         ops=[{"op": "low_rank_affine", "operand": "edit"}],
     )
-    with pytest.raises(MisconfigurationException, match="low_rank_affine"):
-        require_supported(edit, support)
+
+
+def test_the_low_rank_affine_op_is_declared_and_its_treatment_passes_the_check():
+    support = _support()
+    assert "low_rank_affine" in support.ops
+    assert "low_rank_affine" in support_mapping(support)["sections"]["treatments"]["ops"]
+    for tokens in ("last", "all"):
+        require_supported(_low_rank_treatment(tokens), support)
+
+
+def test_a_low_rank_affine_treatment_is_still_bounded_by_the_record_and_the_translation():
+    support = _support()
+    with pytest.raises(MisconfigurationException, match="operand `edit` is in basis `raw`, which is not supported"):
+        require_supported(_low_rank_treatment(basis="raw"), support)
+    with pytest.raises(MisconfigurationException, match="a low-rank map has no axis for one"):
+        require_supported(_low_rank_treatment(tokens={"positions": [1]}), support)
+    narrowed = venngram_support(InterventionSupport(ops={"add"}, position_scopes={"last_token"}), _Capture())
+    with pytest.raises(MisconfigurationException, match=r"\(`low_rank_affine`\): the op is not supported"):
+        require_supported(_low_rank_treatment(), narrowed)

@@ -8,7 +8,7 @@ import yaml
 pytest.importorskip("venngram", reason="the venngram extra is not installed")
 
 from interpretune.analysis.backends.capabilities import InterventionSupport, PositionScope
-from interpretune.analysis.backends.interventions import InterventionSpec, _apply_op_to_region
+from interpretune.analysis.backends.interventions import InterventionSpec, LowRankMap, _apply_op_to_region
 from interpretune.analysis.venngram import (
     check_treatment,
     export_book,
@@ -130,6 +130,65 @@ class TestRoundTrip:
         assert payload[HOOK][0].op == "replace"
 
 
+def _low_rank_map(width: int = WIDTH, rank: int = 2, seed: int = 0) -> LowRankMap:
+    g = torch.Generator().manual_seed(seed)
+    return LowRankMap(
+        torch.randn(width, rank, generator=g),
+        torch.randn(rank, width, generator=g),
+        torch.randn(width, generator=g),
+        torch.randn(width, generator=g),
+        0.5 + torch.rand(width, generator=g),
+    )
+
+
+class TestALowRankMap:
+    """A ``low_rank_affine`` spec is written as a ``low_rank_map`` operand and applies again as it did (#1356)."""
+
+    @pytest.mark.parametrize("scope", ["all_positions", "last_token"])
+    def test_it_round_trips_inline(self, scope):
+        lrm = _low_rank_map()
+        spec = InterventionSpec(lrm, "low_rank_affine", position_scope=scope)
+        payload, treatment = _round_trip({HOOK: spec})
+        operand = treatment.operands["operand_0"]
+        assert operand.kind == "low_rank_map" and operand.basis == "jlens_folded"
+        assert [p.name for p in operand.parts] == ["down", "up", "bias", "mean", "scale"]
+        (back,) = payload[HOOK]
+        assert back.op == "low_rank_affine" and back.position_scope == scope
+        for name, part in lrm.parts().items():
+            assert torch.equal(back.intervention_tensor.parts()[name], part)
+        expected = _apply([spec], REGION.clone())
+        assert not torch.equal(expected, REGION)
+        assert torch.equal(_apply(payload[HOOK], REGION.clone()), expected)
+
+    def test_its_optional_parts_stay_absent(self):
+        lrm = LowRankMap(torch.ones(WIDTH, 1), torch.ones(1, WIDTH))
+        _, treatment = _round_trip({HOOK: InterventionSpec(lrm, "low_rank_affine")})
+        assert [p.name for p in treatment.operands["operand_0"].parts] == ["down", "up"]
+
+    def test_parts_above_the_inline_limit_go_to_the_sidecar_and_the_rest_stay_inline(self, tmp_path):
+        from venngram.operands import INLINE_LIMIT
+
+        width, rank = 128, INLINE_LIMIT // 128 + 1  # each factor one row past the limit
+        lrm = _low_rank_map(width, rank)
+        spec = InterventionSpec(lrm, "low_rank_affine", position_scope="all_positions")
+        with pytest.raises(MisconfigurationException, match="`operand_0.down` has .* pass `sidecar_dir`"):
+            _book({f"blocks.3.{SITE}": spec})
+        document = _book({f"blocks.3.{SITE}": spec}, sidecar_dir=tmp_path)
+        parts = document["treatments"]["exported"]["operands"]["operand_0"]["low_rank_map"]
+        assert parts["down"]["key"] == "operand_0.down" and parts["up"]["key"] == "operand_0.up"
+        assert parts["down"]["file"] == parts["up"]["file"] == "exported.operands.safetensors"
+        assert all("values" in parts[name] for name in ("bias", "mean", "scale"))
+        (tmp_path / "book.yaml").write_text(yaml.safe_dump(document), encoding="utf-8")
+        treatment = load_treatment(tmp_path / "book.yaml").treatment
+        (back,) = treatment_interventions(treatment, site_widths={SITE: width})[HOOK]
+        value = torch.randn(2, 3, width, generator=torch.Generator().manual_seed(1))
+        torch.testing.assert_close(_apply([back], value.clone()), _apply([spec], value.clone()), rtol=0, atol=0)
+
+    def test_a_map_needs_its_basis(self):
+        with pytest.raises(MisconfigurationException, match="pass `basis`"):
+            _book({HOOK: InterventionSpec(_low_rank_map(), "low_rank_affine")}, basis=None)
+
+
 class TestOperands:
     def test_an_operand_above_the_inline_limit_goes_to_a_sidecar(self, tmp_path):
         from venngram.operands import INLINE_LIMIT
@@ -181,6 +240,24 @@ class TestRefusals:
                 {HOOK: InterventionSpec(VECTOR, "reject", -0.5)}, "non-negative `fraction`", id="reject-fraction"
             ),
             pytest.param({HOOK: InterventionSpec(VECTOR, "clamp")}, "neither bound", id="clamp"),
+            pytest.param(
+                {HOOK: InterventionSpec(VECTOR, "replace_with_error")},
+                "op `replace_with_error` has no writer",
+                id="rwe",
+            ),
+            pytest.param(
+                {HOOK: InterventionSpec(_low_rank_map(), "low_rank_affine", 0.5)},
+                "takes no scale_factor",
+                id="lra-dose",
+            ),
+            pytest.param(
+                {HOOK: InterventionSpec(VECTOR, "low_rank_affine")}, "takes a LowRankMap operand", id="lra-tensor"
+            ),
+            pytest.param(
+                {HOOK: InterventionSpec(_low_rank_map(), "low_rank_affine", unit_indices=(0, 1))},
+                "not on unit_indices",
+                id="lra-units",
+            ),
         ],
     )
     def test_refused_by_name(self, interventions, match):
@@ -209,6 +286,7 @@ def test_an_exported_book_passes_venngrams_conformance_under_the_published_recor
             HOOK: [
                 InterventionSpec(VECTOR, "reject", 0.5),
                 InterventionSpec(torch.tensor([1.0, 2.0, 1.0, 1.0]), "scale"),
+                InterventionSpec(_low_rank_map(), "low_rank_affine"),  # a map operand, judged under the record too
             ]
         }
     )

@@ -24,6 +24,7 @@ from interpretune.analysis.backends.ops import executor_for, normalize_op, regis
 __all__ = [
     "PositionScope",
     "InterventionSpec",
+    "LowRankMap",
     "InterventionDict",
     "InterventionValue",
     "expand_intervention_patterns",
@@ -43,6 +44,80 @@ __all__ = [
     "LATENT_SUBHOOK",
 ]
 
+#: The op whose operand is a :class:`LowRankMap` rather than a tensor.
+_LOW_RANK_AFFINE = "low_rank_affine"
+
+
+# compared by identity, as a field-wise comparison of tensors has no single truth value
+@dataclass(frozen=True, eq=False)
+class LowRankMap:
+    r"""The operand of ``low_rank_affine``: venngram's ``low_rank_map`` operand kind, as tensors.
+
+    On each position's activation $x$, a row of $d$ entries, ``low_rank_affine`` gives
+    $x + s \odot ((((x - m) \oslash s) A) B) + b$, where $A$ is ``down``, $B$ is ``up``, $b$ is ``bias``, $m$ is
+    ``mean``, $s$ is ``scale``, and $\odot$ and $\oslash$ act elementwise. An absent ``bias`` or ``mean`` is zero and an
+    absent ``scale`` one, so without them it is $x + (x A) B + b$. ``mean`` and ``scale`` are statistics of the state
+    the low-rank term acts on, supplied with the map rather than computed from the activation, so the op has no
+    epsilon. ``scale`` divides the activation, so its entries must be finite and nonzero; venngram refuses one that
+    is not when it reads a map, and :class:`~interpretune.tuning.interventions.LearnedLowRankMap` when it is built.
+
+    The map spans the activation's last axis: every leading axis indexes independent rows, as a vector operand's does.
+
+    Attributes:
+        down: The down factor $A$, ``(d, r)``.
+        up: The up factor $B$, ``(r, d)``.
+        bias: The bias $b$, ``(d,)``, or ``None``.
+        mean: The mean $m$ subtracted before the low-rank term, ``(d,)``, or ``None``.
+        scale: The scale $s$ the low-rank term's input is divided by and its output multiplied by, ``(d,)``, or
+            ``None``.
+
+    Raises:
+        ValueError: If a part is not a tensor, or the shapes are not ``down`` ``(d, r)``, ``up`` ``(r, d)`` and
+            ``(d,)`` for each of ``bias``, ``mean`` and ``scale`` that is given.
+    """
+
+    down: torch.Tensor
+    up: torch.Tensor
+    bias: torch.Tensor | None = None
+    mean: torch.Tensor | None = None
+    scale: torch.Tensor | None = None
+
+    def __post_init__(self) -> None:
+        parts = self.parts()
+        if wrong := [name for name, part in parts.items() if not isinstance(part, torch.Tensor)]:
+            raise ValueError(f"a low-rank map's parts are tensors; {wrong} are not")
+        shapes = {name: tuple(part.shape) for name, part in parts.items()}
+        down = shapes["down"]
+        if (
+            len(down) != 2
+            or shapes["up"] != (down[1], down[0])
+            or any(shapes[name] != (down[0],) for name in ("bias", "mean", "scale") if name in shapes)
+        ):
+            raise ValueError(
+                "a low-rank map's shapes are `down` (d, r), `up` (r, d) and, where given, `bias`, `mean` and `scale`"
+                f" (d,); got {shapes}"
+            )
+
+    @property
+    def width(self) -> int:
+        """$d$, the width of the activation the map acts on."""
+        return int(self.down.shape[0])
+
+    @property
+    def rank(self) -> int:
+        """$r$, the rank of its low-rank term."""
+        return int(self.down.shape[1])
+
+    def parts(self) -> dict[str, torch.Tensor]:
+        """The parts the map carries, by venngram's part names (an absent optional part is left out)."""
+        named = {"down": self.down, "up": self.up, "bias": self.bias, "mean": self.mean, "scale": self.scale}
+        return {name: part for name, part in named.items() if part is not None}
+
+    def to(self, reference: torch.Tensor) -> LowRankMap:
+        """The map with every part on ``reference``'s device and in its dtype, as an op's tensor operand is moved
+        to the activation's."""
+        return LowRankMap(**{name: part.to(reference) for name, part in self.parts().items()})
+
 
 class InterventionSpec(NamedTuple):
     """Specification for a single hook-point intervention.
@@ -51,7 +126,8 @@ class InterventionSpec(NamedTuple):
         intervention_tensor: Intervention tensor with any shape broadcast-compatible with the
             targeted hook-point slice at the intervention position. This is not restricted to
             ``(d_model,)`` and may instead match higher-rank activations such as
-            ``(n_heads, d_head)`` or latent feature activations.
+            ``(n_heads, d_head)`` or latent feature activations. For ``"low_rank_affine"`` it is a
+            :class:`LowRankMap` instead, the one operand kind that is several tensors.
         op: The op, a name in venngram's registry applied through the executor registered for it
             (:mod:`~interpretune.analysis.backends.ops`). The core ops: ``"replace"`` overwrites the activation
             at the target position with the tensor; ``"add"`` adds ``intervention_tensor * scale_factor`` to the
@@ -68,7 +144,8 @@ class InterventionSpec(NamedTuple):
             with ones where units are left alone, or any broadcast-compatible tensor), so ones are the identity;
             ``"replace_with_error"`` substitutes the tensor while keeping the activation's value, so the result
             equals the activation and its gradient reaches the tensor and not the activation (a straight-through
-            substitution).
+            substitution); ``"low_rank_affine"`` adds an edit that depends on the activation, a low-rank term and a
+            bias (:class:`LowRankMap`), and takes no ``scale_factor``, ``unit_indices`` or ``positions`` list.
         scale_factor: Scalar multiplier applied to *intervention_tensor* before the intervention
             (not used in ``"replace"`` mode and applied to the projected activation in
             ``"project"`` mode).
@@ -111,7 +188,7 @@ class InterventionSpec(NamedTuple):
             frame or chart edit carries its compiled edit here). ``None`` for every core op.
     """
 
-    intervention_tensor: torch.Tensor
+    intervention_tensor: torch.Tensor | LowRankMap
     op: str = "replace"
     scale_factor: float = 1.0
     use_intervention_tensor_as_basis: bool = True
@@ -269,10 +346,15 @@ def _coerce_single_intervention_spec(
         if "intervention_tensor" not in value:
             raise ValueError("Intervention mapping entries must include an 'intervention_tensor' field")
         return InterventionSpec(
-            intervention_tensor=torch.as_tensor(value["intervention_tensor"]),
+            intervention_tensor=_payload_operand(value["intervention_tensor"]),
             **_shared_spec_fields(value, default_op=default_op, default_scale_factor=default_scale_factor),
         )
     raise TypeError(f"Unsupported intervention value type: {type(value)!r}")
+
+
+def _payload_operand(value: Any) -> torch.Tensor | LowRankMap:
+    """A mapping payload's operand: a :class:`LowRankMap` as given, anything else as a tensor."""
+    return value if isinstance(value, LowRankMap) else torch.as_tensor(value)
 
 
 def _coerce_shared_intervention_specs(
@@ -336,13 +418,15 @@ def _validate_intervention_spec(
     target_shape: tuple[int, ...],
     hook_name: str,
 ) -> InterventionSpec:
-    tensor = torch.as_tensor(spec.intervention_tensor)
     op = normalize_op(spec.op)
     if (row_positions := _row_positions(spec)) is not None:
         checked = _validate_intervention_spec(
             spec._replace(position_scope=PositionScope.LAST_TOKEN, row_positions=None), target_shape, hook_name
         )
         return checked._replace(position_scope=PositionScope.POSITIONS, row_positions=row_positions)
+    if op == _LOW_RANK_AFFINE or isinstance(spec.intervention_tensor, LowRankMap):
+        return _validate_low_rank_spec(spec._replace(op=op), target_shape, hook_name)
+    tensor = torch.as_tensor(spec.intervention_tensor)
     positions = _explicit_positions(spec)
     if positions is not None:
         per_row = bool(spec.operand_per_row)
@@ -415,6 +499,53 @@ def _validate_intervention_spec(
         params=spec.params,
         operand_per_row=False,
     )
+
+
+def _low_rank_operand(spec: InterventionSpec, operand: Any) -> LowRankMap:
+    """``operand`` as the :class:`LowRankMap` a ``low_rank_affine`` spec applies, or a refusal naming the field it
+    cannot take.
+
+    Venngram declares ``low_rank_affine`` with a ``low_rank_map`` operand, no value and the whole activation as its
+    only target, so a dose (``scale_factor``) or a unit selection on one has no meaning to apply.
+    """
+    op = normalize_op(spec.op)
+    if op != _LOW_RANK_AFFINE:
+        raise ValueError(f"op {op!r} takes a tensor operand; a LowRankMap is the operand of {_LOW_RANK_AFFINE!r}")
+    if not isinstance(operand, LowRankMap):
+        shape = f" of shape {tuple(operand.shape)}" if isinstance(operand, torch.Tensor) else ""
+        raise ValueError(
+            f"op {_LOW_RANK_AFFINE!r} takes a LowRankMap operand (`down`, `up`, and optionally `bias`, `mean` and"
+            f" `scale`), got a {type(operand).__name__}{shape}"
+        )
+    if spec.scale_factor != 1.0:
+        raise ValueError(
+            f"op {_LOW_RANK_AFFINE!r} takes no scale_factor (venngram declares it without a value), got"
+            f" {spec.scale_factor}; scale the map's `up` factor and `bias` instead"
+        )
+    if spec.unit_indices is not None:
+        raise ValueError(
+            f"op {_LOW_RANK_AFFINE!r} acts on the whole activation, venngram's only target for it, not on unit_indices"
+            f" {tuple(spec.unit_indices)}"
+        )
+    return operand
+
+
+def _validate_low_rank_spec(spec: InterventionSpec, target_shape: tuple[int, ...], hook_name: str) -> InterventionSpec:
+    """A ``low_rank_affine`` spec checked against the hook's per-position shape, or a refusal naming what is
+    wrong."""
+    operand = _low_rank_operand(spec, spec.intervention_tensor)
+    if _explicit_positions(spec) is not None:
+        raise ValueError(
+            f"hook '{hook_name}': op {_LOW_RANK_AFFINE!r} takes one map for every position it edits, and a `positions`"
+            " list takes one operand row per position, which a map has no axis for; use `row_positions` (one"
+            " position per batch row), `last_token` or `all_positions`"
+        )
+    if not target_shape or target_shape[-1] != operand.width:
+        raise ValueError(
+            f"hook '{hook_name}': op {_LOW_RANK_AFFINE!r} maps a last axis of width {operand.width}, and the hook's"
+            f" activation at each position has shape {target_shape}"
+        )
+    return spec._replace(position_scope=normalize_position_scope(spec.position_scope))
 
 
 _BLOCK_LAYER = re.compile(r"^blocks\.(\d+)\.")
@@ -606,7 +737,7 @@ def _expand_intervention_value_for_matches(
         return [
             (
                 _validate_intervention_spec(
-                    InterventionSpec(torch.as_tensor(tensor), **shared),
+                    InterventionSpec(_payload_operand(tensor), **shared),
                     hook_shapes[hook_name],
                     hook_name,
                 ),
@@ -971,6 +1102,24 @@ def _replace_with_error(region: torch.Tensor, operand: torch.Tensor, spec: Inter
     return substituted + (region - substituted).detach()
 
 
+def _low_rank_affine(region: torch.Tensor, operand: LowRankMap | torch.Tensor, spec: InterventionSpec) -> torch.Tensor:
+    r"""$x + s \odot ((((x - m) \oslash s) A) B) + b$ on each row $x$ of ``region`` (:class:`LowRankMap`), out of place
+    and differentiable in the activation and in every part of the map."""
+    lrm = _low_rank_operand(spec, operand)
+    if region.shape[-1] != lrm.width:
+        raise ValueError(
+            f"op {_LOW_RANK_AFFINE!r} maps a last axis of width {lrm.width}, and the region's is {region.shape[-1]}"
+        )
+    state = region if lrm.mean is None else region - lrm.mean
+    if lrm.scale is not None:
+        state = state / lrm.scale
+    term = (state @ lrm.down) @ lrm.up
+    if lrm.scale is not None:
+        term = term * lrm.scale
+    edited = region + term
+    return edited if lrm.bias is None else edited + lrm.bias
+
+
 #: The core ops' executors, registered from the shared op math when this module is imported.
 _CORE_EXECUTORS = {
     "replace": _replace,
@@ -981,6 +1130,7 @@ _CORE_EXECUTORS = {
     "clamp": lambda region, operand, spec: _apply_span_clamp(spec, input_value=region, target=operand),
     "project": lambda region, operand, spec: _apply_projection(spec, input_value=region, target=operand),
     "replace_with_error": _replace_with_error,
+    _LOW_RANK_AFFINE: _low_rank_affine,
 }
 
 
@@ -1012,7 +1162,12 @@ def _apply_op_to_region(input_value: torch.Tensor, spec: InterventionSpec) -> to
     share a name. Dispatch is by name through the executor registry, so an op registered after this module
     (by a user, or from a hub collection) runs through the same path as the core ones.
     """
-    target = torch.as_tensor(spec.intervention_tensor, device=input_value.device, dtype=input_value.dtype)
+    operand = spec.intervention_tensor
+    target: Any
+    if normalize_op(spec.op) == _LOW_RANK_AFFINE or isinstance(operand, LowRankMap):
+        target = _low_rank_operand(spec, operand).to(input_value)
+    else:
+        target = torch.as_tensor(operand, device=input_value.device, dtype=input_value.dtype)
     if spec.unit_indices is not None:
         _validate_unit_indices(spec.unit_indices, input_value.shape[-1])
         indices = torch.tensor(spec.unit_indices, device=input_value.device, dtype=torch.long)
@@ -1077,8 +1232,10 @@ def apply_intervention(
             raise ValueError(f"positions {positions} exceed sequence length {value.shape[1]}")
         if spec.operand_per_row:
             return _apply_per_row(value, spec, positions)
+        operands = spec.intervention_tensor
+        assert isinstance(operands, torch.Tensor)  # validation refuses a positions list on the one op taking a map
         for index, position in enumerate(positions):
-            operand = spec._replace(intervention_tensor=spec.intervention_tensor[index])
+            operand = spec._replace(intervention_tensor=operands[index])
             value[:, position, ...] = _apply_op_to_region(value[:, position, ...], operand)
         return value
 
@@ -1098,6 +1255,7 @@ def apply_intervention(
 def _apply_per_row(value: torch.Tensor, spec: InterventionSpec, positions: tuple[int, ...]) -> torch.Tensor:
     """Apply row ``b``'s operand for each listed position to batch row ``b`` alone."""
     operands = spec.intervention_tensor
+    assert isinstance(operands, torch.Tensor)  # validation refuses a positions list on the one op taking a map
     if operands.shape[0] != value.shape[0]:
         raise ValueError(
             f"operand_per_row: the operand has {operands.shape[0]} batch rows but the batch has {value.shape[0]}; "
@@ -1171,11 +1329,11 @@ def apply_op(value: torch.Tensor, spec: InterventionSpec) -> torch.Tensor:
 
     The out-of-place counterpart of :func:`apply_intervention`, for an op whose operand has parameters (a trainable
     intervention, :mod:`interpretune.tuning.interventions`): the result is differentiable in both ``value`` and
-    ``spec.intervention_tensor``. It edits every position (every row over the axes the operand does not span), or,
-    under ``row_positions``, each batch row at its one listed position, leaving every other position's value and
-    gradient as they were. A spec scoped to ``last_token`` is refused: inside a hook the final real token under left
-    padding is not known, and the caller who knows it passes it as ``row_positions``. So is a ``positions`` list,
-    whose one-operand-per-position layout this path does not take.
+    ``spec.intervention_tensor`` (every part of a :class:`LowRankMap`). It edits every position (every row over the
+    axes the operand does not span), or, under ``row_positions``, each batch row at its one listed position, leaving
+    every other position's value and gradient as they were. A spec scoped to ``last_token`` is refused: inside a hook
+    the final real token under left padding is not known, and the caller who knows it passes it as ``row_positions``.
+    So is a ``positions`` list, whose one-operand-per-position layout this path does not take.
     """
     if (rows := _row_positions(spec)) is not None:
         index = _row_position_index(value, rows)
@@ -1187,8 +1345,11 @@ def apply_op(value: torch.Tensor, spec: InterventionSpec) -> torch.Tensor:
             f"apply_op edits every position, or one position per row under `row_positions`; a spec scoped to "
             f"{spec.position_scope!r} without them needs `apply_intervention`, which knows the final real token"
         )
-    # every leading axis indexes independent rows; the trailing axes the operand spans (at least one) are the units
-    units = 1 if spec.unit_indices is not None else max(torch.as_tensor(spec.intervention_tensor).ndim, 1)
+    # every leading axis indexes independent rows; the trailing axes the operand spans (at least one) are the units, and
+    # a low-rank map spans the last axis alone
+    operand = spec.intervention_tensor
+    spans_one = spec.unit_indices is not None or isinstance(operand, LowRankMap)
+    units = 1 if spans_one else max(torch.as_tensor(operand).ndim, 1)
     if value.ndim < units:
         raise ValueError(
             f"an operand spanning {units} axes cannot apply to an activation of shape {tuple(value.shape)}"
