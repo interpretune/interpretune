@@ -107,6 +107,10 @@ def _default_dashboard_export_root() -> Path:
     return Path(os.getenv("IT_NP_CACHE", str(DEFAULT_IT_NP_CACHE))).expanduser() / "exports"
 
 
+def _default_dashboard_run_root() -> Path:
+    return Path(os.getenv("IT_NP_CACHE", str(DEFAULT_IT_NP_CACHE))).expanduser() / "dashboard_runs"
+
+
 def _default_repo_root(env_var: str, *relative_to_home: str) -> Path:
     env_value = os.getenv(env_var)
     if env_value:
@@ -178,7 +182,7 @@ class NeuronpediaDashboardPipelineConfig:
     prompts_dataset_text_field: str | None = None
     prompts_pretokenized_dataset_path: Path | None = None
     prompts_shared_tokens_file: Path | None = None
-    run_root: Path = DEFAULT_IT_NP_CACHE / "dashboard_runs"
+    run_root: Path = field(default_factory=_default_dashboard_run_root)
     run_name_suffix: str | None = None
     # Explicit override for Neuronpedia source ids, e.g. "{layer}-{source_set_id}". When set it wins
     # over anything the corpus declares, so a consumer can re-key an import deliberately.
@@ -318,6 +322,10 @@ class NeuronpediaDashboardPipelineConfig:
     overlap_local_db_import: bool = False
     webapp_url: str = DEFAULT_LOCAL_NEURONPEDIA_WEBAPP_URL
     archive_partial_dirs: bool = True
+    # What a finished layer leaves besides its outputs: the runner's cached activations and dataset link, the partial
+    # output this run archived for that layer, and batch JSON that has been converted to an export bundle. Outputs
+    # (columnar artifacts, export bundles, and the batch JSON of a run that converts nothing) are always kept.
+    keep_intermediates: bool = False
     resume_from_existing_logs: bool = True
     deduplicate_shared_prompt_tokens: bool = True
     strict_shared_prompt_count: bool = False
@@ -328,7 +336,8 @@ class NeuronpediaDashboardPipelineConfig:
     import_only_local_db: bool = False
 
     def __post_init__(self) -> None:
-        self.run_root = Path(self.run_root)
+        # absolute: the runner is started in another directory and receives paths below this one
+        self.run_root = Path(self.run_root).expanduser().absolute()
         self.export_root = Path(self.export_root)
         self.saedashboard_repo_root = Path(self.saedashboard_repo_root)
         if self.saelens_repo_root is not None:
@@ -435,6 +444,13 @@ class NeuronpediaDashboardPipelineConfig:
     def output_dir_for_layer(self, layer_num: int) -> Path:
         """Where one layer's generated artifacts are written, under :attr:`run_directory`."""
         return self.run_directory / f"layer_{layer_num}"
+
+    def runner_work_dir(self, layer_num: int) -> Path:
+        """The directory one layer's runner is started in, which holds what it writes to its working directory.
+
+        Beside :attr:`run_directory` rather than in it, so a publish of the run never uploads it.
+        """
+        return self.run_root / ".runner_work" / self.run_name / f"layer_{layer_num}"
 
     def layer_lock_path(self, layer_num: int) -> Path:
         """The lock file claiming one layer, which is how concurrent workers avoid duplicating it."""
@@ -1133,6 +1149,41 @@ def _archive_partial_output(output_dir: Path) -> Path:
     return archive_path
 
 
+def _remove_layer_intermediates(
+    config: NeuronpediaDashboardPipelineConfig,
+    layer_num: int,
+    *,
+    archived_partial: Path | None,
+    converted_output: Path | None,
+    logger: logging.Logger,
+) -> None:
+    """Remove what a finished layer no longer needs (see ``keep_intermediates``).
+
+    A failed or interrupted layer never gets here, so a resume finds its batches and cached activations.
+    """
+    if config.keep_intermediates:
+        return
+    directories = [config.runner_work_dir(layer_num)]
+    if archived_partial is not None:
+        directories.append(archived_partial)
+    batches = [
+        path
+        for leaf_dir in (_dashboard_leaf_dirs(converted_output) if converted_output is not None else [])
+        for path in leaf_dir.iterdir()
+        if BATCH_JSON_RE.match(path.name)
+    ]
+    removed_bytes = sum(_directory_stats(path)[1] for path in directories) + sum(p.stat().st_size for p in batches)
+    for path in directories:
+        shutil.rmtree(path, ignore_errors=True)
+    for path in batches:
+        path.unlink(missing_ok=True)
+    logger.info(
+        "Removed intermediates for layer=%s (%.2f GiB; keep them with --keep-intermediates)",
+        layer_num,
+        removed_bytes / 1024**3,
+    )
+
+
 def _path_base_name(path: Path) -> str:
     if not path.suffix:
         return path.name
@@ -1611,8 +1662,10 @@ def _legacy_local_dataset_alias_name(dataset_path: Path) -> str:
 def _materialize_legacy_local_dataset_alias(
     dataset_path: str,
     *,
-    saedashboard_repo_root: Path,
+    runner_work_dir: Path,
 ) -> str:
+    """Link a local dataset into the runner's working directory and return the relative name the runner is
+    given."""
     candidate_path = Path(dataset_path).expanduser()
     if not candidate_path.is_absolute():
         return dataset_path
@@ -1630,7 +1683,8 @@ def _materialize_legacy_local_dataset_alias(
         return dataset_path
 
     alias_name = _legacy_local_dataset_alias_name(resolved_path)
-    alias_path = saedashboard_repo_root / alias_name
+    runner_work_dir.mkdir(parents=True, exist_ok=True)
+    alias_path = runner_work_dir / alias_name
     alias_marker_path = alias_path / LEGACY_LOCAL_DATASET_ALIAS_SOURCE_FILE
 
     if alias_path.is_symlink():
@@ -1860,7 +1914,7 @@ def _legacy_layer_runner_command(
     if not detached_baseline_supports_prompt_dataset_contract:
         dataset_path = _materialize_legacy_local_dataset_alias(
             config.prompts_huggingface_dataset_path,
-            saedashboard_repo_root=config.saedashboard_repo_root,
+            runner_work_dir=config.runner_work_dir(layer_num),
         )
     command = [
         config.python_executable,
@@ -2780,6 +2834,17 @@ def run_dashboard_pipeline(config: NeuronpediaDashboardPipelineConfig) -> list[N
     # (layer_num, results index, layer_start, transferred layer-lock context manager, import future)
     pending_imports: deque[tuple[int, int, float, Any, Future]] = deque()
 
+    archived_partials: dict[int, Path] = {}
+
+    def _finish_layer(layer_num: int, converted_output: Path | None = None) -> None:
+        _remove_layer_intermediates(
+            config,
+            layer_num,
+            archived_partial=archived_partials.pop(layer_num, None),
+            converted_output=converted_output,
+            logger=logger,
+        )
+
     def _drain_oldest_deferred_import() -> None:
         deferred_layer, result_index, deferred_layer_start, lock_cm, import_future = pending_imports.popleft()
         try:
@@ -2803,6 +2868,7 @@ def run_dashboard_pipeline(config: NeuronpediaDashboardPipelineConfig) -> list[N
         )
         deferred_elapsed = time.monotonic() - deferred_layer_start
         logger.info("DONE layer=%s elapsed_seconds=%.1f", deferred_layer, deferred_elapsed)
+        _finish_layer(deferred_layer)
         results[result_index] = dataclass_replace(
             results[result_index], import_summary=deferred_summary, elapsed_seconds=deferred_elapsed
         )
@@ -2920,7 +2986,13 @@ def run_dashboard_pipeline(config: NeuronpediaDashboardPipelineConfig) -> list[N
             if output_dir.exists() and config.archive_partial_dirs:
                 archive_path = _archive_partial_output(output_dir)
                 logger.info("Archived partial output for layer=%s to %s", layer_num, archive_path)
+                # with --no-resume a COMPLETE layer is archived too, and that one is an output to keep
+                if layer_num not in completed_layers_from_logs(*_completed_log_paths(config)):
+                    archived_partials[layer_num] = archive_path
+                # cached activations of the output just archived must not feed the fresh run
+                shutil.rmtree(config.runner_work_dir(layer_num), ignore_errors=True)
             output_dir.mkdir(parents=True, exist_ok=True)
+            config.runner_work_dir(layer_num).mkdir(parents=True, exist_ok=True)
 
             layer_start = time.monotonic()
             logger.info(
@@ -2934,7 +3006,7 @@ def run_dashboard_pipeline(config: NeuronpediaDashboardPipelineConfig) -> list[N
             with pipeline_log_path.open("a", encoding="utf-8") as log_handle:
                 process = subprocess.Popen(
                     _layer_runner_command(config, layer_num, output_dir, prompt_settings=prompt_settings),
-                    cwd=str(config.saedashboard_repo_root),
+                    cwd=str(config.runner_work_dir(layer_num)),  # it imports sae_dashboard through PYTHONPATH
                     env=env,
                     stdout=log_handle,
                     stderr=subprocess.STDOUT,
@@ -2976,6 +3048,7 @@ def run_dashboard_pipeline(config: NeuronpediaDashboardPipelineConfig) -> list[N
                     layer_num,
                 )
                 logger.info("DONE layer=%s elapsed_seconds=%.1f", layer_num, elapsed_seconds)
+                _finish_layer(layer_num)
                 results.append(
                     NeuronpediaDashboardLayerResult(
                         layer_num=layer_num,
@@ -3028,6 +3101,7 @@ def run_dashboard_pipeline(config: NeuronpediaDashboardPipelineConfig) -> list[N
                 elapsed_seconds = time.monotonic() - layer_start
                 _log_host_memory(logger, stage="layer_done", layer_num=layer_num)
                 logger.info("DONE layer=%s elapsed_seconds=%.1f", layer_num, elapsed_seconds)
+                _finish_layer(layer_num)
                 results.append(
                     NeuronpediaDashboardLayerResult(
                         layer_num=layer_num,
@@ -3051,6 +3125,7 @@ def run_dashboard_pipeline(config: NeuronpediaDashboardPipelineConfig) -> list[N
                     layer_num,
                 )
                 logger.info("DONE layer=%s elapsed_seconds=%.1f", layer_num, elapsed_seconds)
+                _finish_layer(layer_num)
                 results.append(
                     NeuronpediaDashboardLayerResult(
                         layer_num=layer_num,
@@ -3090,6 +3165,9 @@ def run_dashboard_pipeline(config: NeuronpediaDashboardPipelineConfig) -> list[N
             elapsed_seconds = time.monotonic() - layer_start
             _log_host_memory(logger, stage="layer_done", layer_num=layer_num)
             logger.info("DONE layer=%s elapsed_seconds=%.1f", layer_num, elapsed_seconds)
+            # an import that was requested and skipped (no database) may still want the batches
+            import_settled = should_import or not config.import_to_local_db
+            _finish_layer(layer_num, converted_output=output_dir if import_settled else None)
             results.append(
                 NeuronpediaDashboardLayerResult(
                     layer_num=layer_num,
@@ -3443,6 +3521,11 @@ def _create_argument_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--no-archive-partials", action="store_true")
+    parser.add_argument(
+        "--keep-intermediates",
+        action=argparse.BooleanOptionalAction,
+        help="Keep a finished layer's cached activations, superseded partial output and converted batch JSON.",
+    )
     parser.add_argument("--no-resume", action="store_true")
     parser.add_argument("--torch-cuda-alloc-conf")
     return parser

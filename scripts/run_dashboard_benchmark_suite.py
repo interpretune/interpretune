@@ -21,6 +21,7 @@ import os
 import shutil
 import subprocess
 import sys
+from dataclasses import fields as dataclass_fields
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,7 @@ from dashboard_benchmark_artifacts import (
     ParityResult,
     activation_row_parity,
     extract_root,
+    find_variant_leaves,
     render_mermaid_diagram,
     render_summary_markdown,
     select_parity_pair,
@@ -242,6 +244,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip the per-feature activation row parity pass (loads all legacy batch JSONs).",
     )
+    parser.add_argument(
+        "--keep-run-dirs",
+        action="store_true",
+        help="Keep the generated dashboards and export bundles of the packaged legs (default: remove them once the "
+        "package is written; a failed leg's are always kept).",
+    )
     return parser
 
 
@@ -358,6 +366,19 @@ def record_failed_legs(session_root: Path, failed: list[str]) -> None:
     record = json.loads(path.read_text(encoding="utf-8"))
     record["failed_legs"] = failed
     path.write_text(json.dumps(record, indent=2), encoding="utf-8")
+
+
+def remove_run_dirs(session_root: Path, package_dir: Path) -> None:
+    """Remove the packaged legs' generated dashboards, keeping in the record the parity a re-stamp would
+    recompute."""
+
+    path = session_root / MEASUREMENT_RECORD_NAME
+    record = json.loads(path.read_text(encoding="utf-8"))
+    extracted = json.loads((package_dir / "extracted_data.json").read_text(encoding="utf-8"))
+    record["parities"] = extracted["parities"]
+    path.write_text(json.dumps(record, indent=2), encoding="utf-8")
+    for _, leaf in find_variant_leaves(session_root):
+        shutil.rmtree(leaf / "run_root", ignore_errors=True)
 
 
 _LOAD_CONVERTER = (
@@ -673,8 +694,16 @@ def build_package(args: argparse.Namespace, source_root: Path, package_dir: Path
     if not variants:
         raise SystemExit(f"No successful benchmark variants found under {source_root}")
 
+    # present once the run directories were removed, when the batch JSON the parity pass reads is gone
+    recorded_parities = (read_measurement_record(source_root) or {}).get("parities")
     parities: dict[str, ParityResult] = {}
-    if not args.skip_parity:
+    if recorded_parities is not None:
+        if not args.skip_parity:
+            parities = {
+                scenario: ParityResult(**{f.name: parity[f.name] for f in dataclass_fields(ParityResult)})
+                for scenario, parity in recorded_parities.items()
+            }
+    elif not args.skip_parity:
         for scenario, group in variants_by_scenario(variants).items():
             pair = select_parity_pair(group)
             if pair is not None:
@@ -813,6 +842,8 @@ def main() -> int:
 
     package_dir = args.package_root or DEFAULT_PACKAGE_PARENT / source_root.name
     build_package(args, source_root, package_dir)
+    if args.from_existing is None and not args.keep_run_dirs:
+        remove_run_dirs(source_root, package_dir)
     failed_legs = (read_measurement_record(source_root) or {}).get("failed_legs", [])
     if failed_legs:
         print(f"FAILED legs: {', '.join(failed_legs)}", flush=True)

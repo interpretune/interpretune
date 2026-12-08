@@ -1108,6 +1108,21 @@ reaching for without the truncation.
 This matters whenever you are deciding that generated output does not exist. Absence from `dashboard_runs/` is not
 absence from disk, and a layer that looks unbuilt may simply have been built somewhere else.
 
+### What a finished layer keeps
+
+A layer's outputs stay: its columnar artifacts, its export bundle, and the batch JSON of a run that converts nothing.
+When the layer finishes, and its import if one was requested, the pipeline removes the rest:
+
+- the runner's working directory, `<run-root>/.runner_work/<run name>/layer_<n>`, which holds its `cached_activations/`
+  and the dataset link of a legacy JSONL run;
+- batch JSON that was converted to an export bundle;
+- the `layer_<n>.partial.<timestamp>` directory this run archived, unless the archived layer was complete (a `--no-resume`
+  run archives complete layers too).
+
+A layer that fails or is interrupted keeps everything, so it can resume. Pass `--keep-intermediates` (or set
+`keep_intermediates: true`) to keep all of it for a finished layer too. Shared prompt token files stay beside their
+dataset, where later runs reuse them.
+
 ### Operational troubleshooting for GPU1 background runs
 
 The 2026-05-01 production `gemmascope-2-transcoder-262k-rte` GPU1 run exposed a few operator lessons that are easy to misread from the logs.
