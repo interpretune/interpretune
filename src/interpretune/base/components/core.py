@@ -143,7 +143,8 @@ class BaseConfigImpl:
             if log_dir is not None:
                 target_log_dir = Path(log_dir)
 
-        if self.it_cfg.log_to_file and target_log_dir is not None:
+        log_to_file = core_ld is not None if self.it_cfg.log_to_file is None else self.it_cfg.log_to_file
+        if log_to_file and target_log_dir is not None:
             target_log_dir.mkdir(exist_ok=True, parents=True)
             log_file = target_log_dir / f"{logger_name.replace('.', '_')}.log"
             matched = self._existing_file_handler_matches(existing_files, logger_name, log_file)
@@ -196,7 +197,7 @@ class BaseConfigImpl:
         setup)."""
         # Ensure experiment_id exists before creating directories
         self._init_experiment_id()
-        # Create the experiment dir first so that log directory exists
+        # Resolve the experiment dir first, so that the logging below knows it
         self._create_experiment_dir()
         # Now configure logging to attach file handlers into the experiment directory if requested
         self._configure_logging()
@@ -208,7 +209,9 @@ class BaseConfigImpl:
             return
         # coerce to pathlib.Path so we can safely call mkdir; original value may be str/PathLike
         path_dir = Path(log_dir) / self._it_state._init_hparams["experiment_id"]
-        path_dir.mkdir(exist_ok=True, parents=True)
+        # a directory nobody asked for is created by the first output written to it, not by constructing the module
+        if self.it_cfg.core_log_dir is not None:
+            path_dir.mkdir(exist_ok=True, parents=True)
         self._it_state._log_dir = path_dir
 
     def _capture_hyperparameters(self) -> None:

@@ -45,6 +45,16 @@ Either form keeps the fields of the files' mapping that it does not name. Mappin
 scalar replaces the files' value. `--print_config` shows the parsed arguments only, so a nested path is not in its
 output, although the session is built with it.
 
+## Where a core run writes: `core_log_dir`
+
+Set `core_log_dir` on the module configuration to keep a run's outputs. Each module then gets
+`<core_log_dir>/<experiment id>/`, and the interpretune log is written to `<core_log_dir>/interpretune.log`.
+
+Without it, constructing a module writes nothing. Outputs that default to the run's log directory (analysis datasets,
+profiler traces, memory statistics and attribution graphs) go to `<system temp dir>/<experiment id>/`. The first output
+written there creates the directory, and interpretune does not remove it. `module.core_log_dir` names the directory in
+both cases. Under Lightning it is the Trainer's log directory.
+
 ## Lightning precision plugins only convert floating-point tensors
 
 When composing with the Lightning adapter, note that Lightning precision plugins convert inputs

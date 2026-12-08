@@ -37,6 +37,7 @@ import logging
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -218,14 +219,10 @@ def run_cli_benchmark(
     ts = timestamp()
 
     start = time.monotonic()
-    result = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        cwd=str(REPO_ROOT),
-        env=env,
-        timeout=timeout,
-    )
+    # the configurations write their logs and checkpoints relative to the working directory, which the score does not
+    # need, so they are removed with the run rather than left in the checkout
+    with tempfile.TemporaryDirectory(prefix="it_benchmark_") as run_dir:
+        result = subprocess.run(cmd, capture_output=True, text=True, cwd=run_dir, env=env, timeout=timeout)
     duration = time.monotonic() - start
 
     raw_output = result.stdout + "\n--- STDERR ---\n" + result.stderr

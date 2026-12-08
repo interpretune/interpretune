@@ -5,10 +5,13 @@ This module patches circuit_tracer files with analysis hooks using regex-based l
 
 from __future__ import annotations
 
+import atexit
 import importlib.util
 import re
+import shutil
 import sys
 import tempfile
+from functools import cache
 from pathlib import Path
 from typing import Any, Callable
 import logging
@@ -17,6 +20,18 @@ from .config_parser import FileHook
 
 # the opening of a triple-quoted string, with any string prefix Python accepts before it (r, u, b, f and their pairs)
 _DOCSTRING_OPEN = re.compile(r'^(?:[rRuUbBfF]{1,2})?("""|\'\'\')')
+
+
+@cache
+def _patched_module_dir() -> Path:
+    """The directory this process's patched modules are written to.
+
+    It lasts as long as the process, since tracebacks and ``inspect`` read a loaded module's source from its file, and
+    is removed at exit with the bytecode Python writes beside them.
+    """
+    root = Path(tempfile.mkdtemp(prefix="interpretune_patched_"))
+    atexit.register(shutil.rmtree, root, ignore_errors=True)
+    return root
 
 
 class HookRegistry:
@@ -248,7 +263,9 @@ def patch_file_with_hooks(
 
     # Write patched file
     if output_path is None:
-        temp_file = tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False, encoding="utf-8")
+        temp_file = tempfile.NamedTemporaryFile(
+            mode="w", suffix=".py", delete=False, encoding="utf-8", dir=_patched_module_dir()
+        )
         output_path = Path(temp_file.name)
         temp_file.writelines(lines)
         temp_file.close()

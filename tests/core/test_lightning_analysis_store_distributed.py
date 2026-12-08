@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +19,7 @@ import torch.distributed as dist
 from torch.utils.data import DataLoader, DistributedSampler, SequentialSampler
 
 from interpretune.utils import MisconfigurationException
+from tests.rank_launch import run_ranks
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKER = Path(__file__).with_name("distributed_lightning_store_worker.py")
@@ -42,7 +42,8 @@ def _launch(mode: str, out_dir: Path) -> list[dict]:
         cmd = [sys.executable, *worker]
     else:
         cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", "2", *worker]
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
+    # a launch takes well under a minute, and CI reruns a failure twice, so a hang costs about 15 minutes
+    proc = run_ranks(cmd, env=env, timeout=300)
     assert proc.returncode == 0, f"{mode} run failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
     return [json.loads((out_dir / f"{mode}_rank{rank}.json").read_text(encoding="utf-8")) for rank in range(ranks)]
 

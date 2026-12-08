@@ -71,7 +71,7 @@ def test_recommended_declaration_rounds_up_with_margin():
     assert recommended_gb(6.5) == 7.5
 
 
-def _special_tests(*args: str) -> subprocess.CompletedProcess:
+def _special_tests(log_dir: Path, *args: str) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if k != "GPU_LEASE_CMD"}
     env["CUDA_VISIBLE_DEVICES"] = ""
     # the runner starts each pytest process with `python` from PATH; make it this interpreter
@@ -84,6 +84,7 @@ def _special_tests(*args: str) -> subprocess.CompletedProcess:
             "--config",
             "pyproject.toml",
             "--mark_type=standalone",
+            f"--log-dir={log_dir}",
             *args,
         ],
         cwd=ROOT,
@@ -95,16 +96,16 @@ def _special_tests(*args: str) -> subprocess.CompletedProcess:
 
 
 @RunIf(skip_windows=True, skip_mac_os=True)
-def test_an_empty_special_phase_fails():
+def test_an_empty_special_phase_fails(tmp_path):
     """A phase that collects nothing must not read as a passing phase."""
-    proc = _special_tests("--filter_pattern=no_test_matches_this_pattern_xyz")
+    proc = _special_tests(tmp_path, "--filter_pattern=no_test_matches_this_pattern_xyz")
     assert proc.returncode != 0, proc.stdout[-2000:]
     assert "No tests were selected" in proc.stdout
 
 
 @RunIf(skip_windows=True, skip_mac_os=True)
-def test_an_empty_special_phase_passes_when_declared():
-    proc = _special_tests("--filter_pattern=no_test_matches_this_pattern_xyz", "--allow-empty")
+def test_an_empty_special_phase_passes_when_declared(tmp_path):
+    proc = _special_tests(tmp_path, "--filter_pattern=no_test_matches_this_pattern_xyz", "--allow-empty")
     assert proc.returncode == 0, proc.stdout[-2000:]
 
 

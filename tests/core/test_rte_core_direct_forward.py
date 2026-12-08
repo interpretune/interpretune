@@ -16,12 +16,11 @@ import pytest
 import torch
 
 import interpretune as it
-from interpretune.hub.components import local_publish
-from tests.rte_component import rte_component_source, rte_entrypoint_src
+from tests.rte_component import publish_rte
 
 
-def _core_session(adapters: tuple, dataset_dir: Path) -> it.ITSession:
-    rev = local_publish(rte_component_source(), "speediedan/rte", entrypoint_src=rte_entrypoint_src())
+def _core_session(adapters: tuple, dataset_dir: Path, components_cache: Path) -> it.ITSession:
+    rev = publish_rte(components_cache)
     dm_cfg, m_cfg, dm_cls, m_cls = it.hub.load("speediedan/rte", "rte_demo.gpt2.core", revision=rev)
     # A per-test dataset directory: `prepare_data` rewrites the saved dataset, and on Windows a dataset another
     # session still has memory-mapped cannot be overwritten (OSError 22 on the arrow file).
@@ -33,7 +32,7 @@ def _core_session(adapters: tuple, dataset_dir: Path) -> it.ITSession:
     )
 
 
-def test_a_batch_keyed_for_another_forward_is_refused_by_name_at_the_forward(tmp_path):
+def test_a_batch_keyed_for_another_forward_is_refused_by_name_at_the_forward(tmp_path, components_cache):
     """The mistake the core config shipped with: the TransformerLens bridge's ``input`` key on an HF-backed module.
 
     Analysis paths resolve either name, so setup and every analysis test must still accept it; the direct forward a
@@ -42,7 +41,7 @@ def test_a_batch_keyed_for_another_forward_is_refused_by_name_at_the_forward(tmp
     """
     from interpretune.utils import MisconfigurationException
 
-    rev = local_publish(rte_component_source(), "speediedan/rte", entrypoint_src=rte_entrypoint_src())
+    rev = publish_rte(components_cache)
     dm_cfg, m_cfg, dm_cls, m_cls = it.hub.load("speediedan/rte", "rte_demo.gpt2.core", revision=rev)
     dm_cfg.dataset_path = tmp_path / "rte_dataset"
     dm_cfg.tokenizer_kwargs["model_input_names"] = ["input", "attention_mask"]
@@ -64,9 +63,9 @@ def test_a_batch_keyed_for_another_forward_is_refused_by_name_at_the_forward(tmp
         session.module(**inputs)
 
 
-def test_core_module_direct_forward_accepts_its_own_batches(tmp_path):
+def test_core_module_direct_forward_accepts_its_own_batches(tmp_path, components_cache):
     """The batches the datamodule yields must be ones the module's forward accepts."""
-    session = _core_session((it.Adapter.core,), tmp_path / "rte_dataset")
+    session = _core_session((it.Adapter.core,), tmp_path / "rte_dataset", components_cache)
     it.it_init(session.module, session.datamodule)
     batch = next(iter(session.datamodule.test_dataloader()))
     inputs = {k: v for k, v in batch.items() if k != "labels"}
@@ -75,12 +74,12 @@ def test_core_module_direct_forward_accepts_its_own_batches(tmp_path):
     assert out.logits.shape[0] == batch["input_ids"].shape[0]
 
 
-def test_lightning_trainer_predict_runs_on_the_core_module(tmp_path):
+def test_lightning_trainer_predict_runs_on_the_core_module(tmp_path, components_cache):
     """The loop #55's demo needs: Lightning's Trainer.predict over the shippable core config, on CPU."""
     pytest.importorskip("lightning")
     from lightning.pytorch import Trainer
 
-    session = _core_session((it.Adapter.lightning,), tmp_path / "rte_dataset")
+    session = _core_session((it.Adapter.lightning,), tmp_path / "rte_dataset", components_cache)
     trainer = Trainer(
         default_root_dir=tmp_path,
         accelerator="cpu",

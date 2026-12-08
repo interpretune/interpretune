@@ -1,8 +1,6 @@
 from __future__ import annotations
 import pytest
-import tempfile
 import os
-from pathlib import Path
 from datetime import datetime
 from typing import Any
 
@@ -19,7 +17,7 @@ from interpretune.analysis.ops.dispatcher import AnalysisOpDispatcher
 
 
 @pytest.fixture
-def op_serialization_fixt():
+def op_serialization_fixt(tmp_path_factory):
     """Create a test utility for serializing and loading analysis results."""
 
     def _op_serialization_fixt(
@@ -57,8 +55,7 @@ def op_serialization_fixt():
             save_dir = base_dir / "test_datasets" / dataset_name
         else:
             # Fallback to temporary directory if no save_dir configured
-            tmp_dir = tempfile.mkdtemp()
-            base_dir = Path(tmp_dir)
+            base_dir = tmp_path_factory.mktemp("op_serialization")
             save_dir = base_dir / dataset_name
 
         log_resource_snapshot(

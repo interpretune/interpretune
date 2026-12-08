@@ -9,7 +9,6 @@ the toy is built on a visible accelerator, and its weights would then depend on 
 from __future__ import annotations
 
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -18,6 +17,7 @@ import torch
 import torch.distributed as dist
 
 from interpretune.utils import _CT_AVAILABLE, _FTS_AVAILABLE
+from tests.rank_launch import run_ranks
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKER = Path(__file__).with_name("distributed_ct_runner_worker.py")
@@ -35,7 +35,7 @@ def _launch(out_dir: Path, *extra: str, nproc: int = 0) -> list[dict]:
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(REPO_ROOT), env.get("PYTHONPATH")) if p)
     worker = [str(WORKER), "--out-dir", str(out_dir), *extra]
     launcher = ["-m", "torch.distributed.run", "--standalone", "--nproc-per-node", str(nproc)] if nproc else []
-    proc = subprocess.run([sys.executable, *launcher, *worker], env=env, capture_output=True, text=True, timeout=900)
+    proc = run_ranks([sys.executable, *launcher, *worker], env=env, timeout=900)
     assert proc.returncode == 0, f"run failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
     return [torch.load(out_dir / f"rank{rank}.pt", weights_only=False) for rank in range(max(nproc, 1))]
 

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +20,7 @@ import interpretune.utils.materialize as materialize
 from interpretune.config.mixins import HFFromPretrainedConfig
 from interpretune.runners.distributed import params_on_meta
 from interpretune.utils import MisconfigurationException
+from tests.rank_launch import run_ranks
 
 SUFFIX = ["module:model.layers.2", "module:model.layers.3", "module:model.norm", "module:lm_head"]
 
@@ -224,7 +224,7 @@ def _launch(checkpoint, out_dir, mode: str) -> list[dict]:
     env["CUDA_VISIBLE_DEVICES"] = ""
     worker = [str(WORKER), "--checkpoint", str(checkpoint), "--out-dir", str(out_dir), "--mode", mode]
     cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", "2", *worker]
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
+    proc = run_ranks(cmd, env=env, timeout=900)
     assert proc.returncode == 0, f"ddp run failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
     return [json.loads((out_dir / f"rank{rank}.json").read_text(encoding="utf-8")) for rank in range(2)]
 

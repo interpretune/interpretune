@@ -506,6 +506,9 @@ omit = [
 
 [tool.pytest.ini_options]
 pythonpath = "tests"
+# a test still running after this many seconds writes every thread's stack to the log (it is not stopped), so a
+# hang names itself; longer than any launch timeout but the CLI's two-rank runs
+faulthandler_timeout = 1200
 importmode = "importlib"
 norecursedirs = [
     ".git",

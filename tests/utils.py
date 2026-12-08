@@ -4,8 +4,12 @@ import importlib
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import reduce
+from functools import cache, reduce
+from pathlib import Path
+import atexit
 import os
+import shutil
+import tempfile
 
 import torch
 
@@ -15,6 +19,18 @@ from interpretune.config import GenerativeClassificationConfig, CoreGenerationCo
 ################################################################################
 # Test Utility Functions
 ################################################################################
+
+
+@cache
+def process_temp_dir(prefix: str) -> Path:
+    """One temporary directory per ``prefix`` for this process, removed when it exits.
+
+    For paths that configurations name before any test's ``tmp_path`` exists. A fixed name under the system temp
+    directory would be left behind, and would be shared with every other run on the host.
+    """
+    root = Path(tempfile.mkdtemp(prefix=prefix))
+    atexit.register(shutil.rmtree, root, ignore_errors=True)
+    return root
 
 
 @dataclass(kw_only=True)

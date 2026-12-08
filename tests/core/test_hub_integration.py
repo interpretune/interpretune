@@ -26,7 +26,8 @@ class TestHubIntegration:
         self.hub_cache = self.temp_dir / "hub_cache"
         self.hub_cache.mkdir()
 
-        self.cache_dir = Path(tempfile.mkdtemp())
+        self.cache_dir = self.temp_dir / "it_cache"
+        self.cache_dir.mkdir()
 
         rank_zero_debug(f"[HUB_INTEGRATION_SETUP] Created temp_dir: {self.temp_dir}")
         rank_zero_debug(f"[HUB_INTEGRATION_SETUP] Created hub_cache: {self.hub_cache}")
@@ -77,7 +78,8 @@ another_op:
         rank_zero_debug(f"[HUB_INTEGRATION_SETUP] ops.yaml size: {self.test_ops_yaml.stat().st_size} bytes")
 
         # Create additional ops path
-        self.custom_ops_root_dir = Path(tempfile.mkdtemp())
+        self.custom_ops_root_dir = self.temp_dir / "custom_ops_root"
+        self.custom_ops_root_dir.mkdir()
         self.custom_ops_dir = self.custom_ops_root_dir / "custom_ops"
         self.custom_ops_dir.mkdir()
         self.custom_ops_yaml = self.custom_ops_dir / "my_ops.yaml"
