@@ -99,9 +99,9 @@ def _cached_op_revision(source: str) -> str | None:
         return None
     namespace = source.split(":", 1)[1]
     user, _, repo = namespace.partition(".")
-    from interpretune.hub.pins import read_op_pin
+    from interpretune.hub.pins import read_pin
 
-    pin = read_op_pin(f"{user}/{repo}", cache_root=IT_ANALYSIS_HUB_CACHE)
+    pin = read_pin(f"{user}/{repo}", IT_ANALYSIS_HUB_CACHE)
     if pin is not None:
         return pin["commit"]
     ref = Path(IT_ANALYSIS_HUB_CACHE) / f"models--{user}--{repo}" / "refs" / "main"

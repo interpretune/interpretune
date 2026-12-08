@@ -30,6 +30,7 @@ from interpretune.hub.manifest import (
     check_experiment_key_parity,
     validate_component_manifest,
 )
+from interpretune.hub.pins import clear_pin, read_pin, record_pin
 
 
 # The predicate lives in `interpretune.utils.requirements`, NOT here: it is shared by the hub and bundled
@@ -122,9 +123,17 @@ def _explain_404(repo_id: str, exc: BaseException | None = None) -> HubUnreachab
 
 
 def pull_component_manifest(
-    repo_id: str, revision: str | None = None, cache_dir: Path | None = None, token: str | None = None
+    repo_id: str,
+    revision: str | None = None,
+    cache_dir: Path | None = None,
+    token: str | None = None,
+    *,
+    pin: bool = True,
 ) -> tuple[dict, str]:
     """Fetch and validate a component repo's manifest; returns ``(manifest, resolved_commit)``.
+
+    A ``revision`` other than ``main`` is recorded as this environment's pin, unless ``pin`` is False: the follow-up
+    fetches of a pull name the commit the first one resolved to, which the caller did not ask to pin.
 
     A 404 is re-raised as :class:`HubUnreachableError`, whose message carries both readings (absent, or not
     visible to this token), since the bare error reads as conclusive absence and is not.
@@ -146,12 +155,23 @@ def pull_component_manifest(
         yaml.safe_load(Path(path).read_text(encoding="utf-8")), source=f"{repo_id}@{revision}"
     )
     commit = _snapshot_revision(Path(path))
+    _resolved_in_process.pop(_process_key(repo_id, cache_dir), None)  # a pull is this process asking for a revision
     if revision and revision != "main":
+        if not pin:
+            return manifest, commit
         # A pinned fetch writes a complete snapshot that nothing could address: hf_hub_download writes
         # `refs/main` only for an unpinned fetch, and resolution read nothing else, so following the trust
         # posture's own advice (pin a revision) on a clean machine produced a component the loader reported as
         # never cached while the snapshot sat beside the message. The pin is recorded where resolution looks.
         record_component_pin(repo_id, commit, requested_revision=revision, cache_dir=cache_dir)
+    elif (pinned := read_component_pin(repo_id, cache_dir)) and pinned != commit:
+        from interpretune.utils.logging import rank_zero_warn
+
+        rank_zero_warn(
+            f"{repo_id!r} resolved `main` to {commit[:12]}, but this environment pins it to {pinned[:12]} and "
+            f"loads keep resolving the pin. Move the pin with interpretune.hub.pull({repo_id!r}, "
+            f"revision={commit!r}) or release it with interpretune.hub.unpin({repo_id!r})."
+        )
     return manifest, commit
 
 
@@ -192,16 +212,22 @@ def pull_component_config(
 
 
 def pull_experiment_config(
-    repo_id: str, key: str, revision: str | None = None, cache_dir: Path | None = None, token: str | None = None
+    repo_id: str,
+    key: str,
+    revision: str | None = None,
+    cache_dir: Path | None = None,
+    token: str | None = None,
+    *,
+    pin: bool = True,
 ) -> tuple[str, dict]:
     """Manifest-first fetch of ONE experiment definition by key; returns ``(canonical_key, config_body)``.
 
     The experiment parity-check (filename == manifest key == the config's own ``EXPERIMENT_NAME``)
     runs on the fetched file before it is returned, the same derived-from-fields discipline as the
     module kind. A request against a component whose kinds carry no `experiment` names what it found
-    rather than guessing.
+    rather than guessing. ``pin`` is as for :func:`pull_component_manifest`.
     """
-    manifest, commit = pull_component_manifest(repo_id, revision=revision, cache_dir=cache_dir, token=token)
+    manifest, commit = pull_component_manifest(repo_id, revision=revision, cache_dir=cache_dir, token=token, pin=pin)
     enforce_component_requires(manifest, source=f"{repo_id}@{commit[:12]}")
     if "experiment" not in (manifest.get("kinds") or []):
         raise KeyError(
@@ -459,45 +485,68 @@ def _hub_snapshots(repo_dir: Path) -> list[str]:
     return sorted(p.name for p in snapshots.iterdir() if p.is_dir() and not is_local_revision(p.name))
 
 
-#: The ref a revision-pinned fetch records, inside the repo's HF cache layout beside `refs/main`. Resolution
-#: prefers it, so a pinned environment keeps executing what it pinned even after an unpinned fetch moves `main`.
+#: The ref that held a component's pin for the whole cache, before pins belonged to an environment
+#: (`interpretune.hub.pins`). It is read as the default of an environment with no pin of its own, and never written.
 COMPONENT_PIN_REF = "it-pinned"
+
+#: The commit each component first resolved to in this process without a named revision, by cache and repo. A process
+#: keeps it when another one moves the ref or the pin underneath it, so a long job runs one snapshot of a component.
+_resolved_in_process: dict[tuple[str, str], str] = {}
 
 
 def _repo_dir(repo_id: str, cache_dir: Path | None) -> Path:
     return Path(cache_dir or IT_COMPONENTS_HUB_CACHE) / f"models--{repo_id.replace('/', '--')}"
 
 
+def _process_key(repo_id: str, cache_dir: Path | None) -> tuple[str, str]:
+    return str(Path(cache_dir or IT_COMPONENTS_HUB_CACHE).absolute()), repo_id
+
+
 def record_component_pin(repo_id: str, commit: str, *, requested_revision: str, cache_dir: Path | None = None) -> Path:
-    """Write the pin marker for one component repo; re-pulling at another revision moves it."""
-    if not commit:
-        raise ValueError(f"refusing to record an empty commit for {repo_id!r}")
-    refs = _repo_dir(repo_id, cache_dir) / "refs"
-    refs.mkdir(parents=True, exist_ok=True)
-    path = refs / COMPONENT_PIN_REF
-    path.write_text(commit, encoding="utf-8")
-    return path
+    """Pin one component repo for this environment; re-pulling at another revision moves the pin."""
+    _resolved_in_process.pop(_process_key(repo_id, cache_dir), None)
+    root = Path(cache_dir or IT_COMPONENTS_HUB_CACHE)
+    return record_pin(repo_id, commit, requested_revision, root, default_ref=COMPONENT_PIN_REF)
 
 
 def read_component_pin(repo_id: str, cache_dir: Path | None = None) -> str | None:
-    """The pinned commit for a component repo, or ``None`` when unpinned."""
-    path = _repo_dir(repo_id, cache_dir) / "refs" / COMPONENT_PIN_REF
-    try:
-        return path.read_text(encoding="utf-8").strip() or None
-    except OSError:
-        return None
+    """The commit this environment pins a component repo to, or ``None`` when unpinned."""
+    pin = read_pin(repo_id, Path(cache_dir or IT_COMPONENTS_HUB_CACHE), default_ref=COMPONENT_PIN_REF)
+    return pin["commit"] if pin else None
 
 
 def clear_component_pin(repo_id: str, cache_dir: Path | None = None) -> bool:
-    """Release a component pin; returns whether one existed.
+    """Release this environment's pin of a component; returns whether one existed.
 
     Resolution then reads ``refs/main`` again.
     """
-    path = _repo_dir(repo_id, cache_dir) / "refs" / COMPONENT_PIN_REF
-    if not path.is_file():
-        return False
-    path.unlink()
-    return True
+    _resolved_in_process.pop(_process_key(repo_id, cache_dir), None)
+    return clear_pin(repo_id, Path(cache_dir or IT_COMPONENTS_HUB_CACHE), default_ref=COMPONENT_PIN_REF)
+
+
+class ComponentPinEvictedError(KeyError):
+    """The revision this environment pins a component to is no longer in the cache."""
+
+
+def _bound_in_process(repo_id: str, revision: str, cached: list[str], cache_dir: Path | None) -> str:
+    """The commit this process runs: the first one it resolved, not the one a ref or pin was since moved to."""
+    key = _process_key(repo_id, cache_dir)
+    if key not in _resolved_in_process and revision not in cached:
+        return revision  # a ref to a snapshot without its manifest: nothing was resolved, so nothing binds
+    first = _resolved_in_process.setdefault(key, revision)
+    if first == revision:
+        return revision
+    moved = (
+        f"Component {repo_id!r} resolved to {describe_revision(first)} earlier in this process, and another process "
+        f"has since moved it to {describe_revision(revision)}"
+    )
+    switch = f"To switch, call interpretune.hub.pull({repo_id!r}) here, or name a revision."
+    if first not in cached:
+        raise KeyError(f"{moved}; the earlier snapshot is no longer cached, so this process cannot keep it. {switch}")
+    from interpretune.utils.logging import rank_zero_warn
+
+    rank_zero_warn(f"{moved}. This process keeps {describe_revision(first)}. {switch}")
+    return first
 
 
 def cached_component_revisions(repo_id: str, cache_dir: Path | None = None) -> list[str]:
@@ -513,9 +562,12 @@ def resolve_component_manifest(
 ) -> tuple[dict, Path, str]:
     """CACHE-ONLY manifest read: returns ``(manifest, snapshot_dir, revision)``; never touches the network.
 
-    Reads the repo's cached ``refs/main`` revision from the components cache — whether it got there via
-    an explicit hub fetch or the local-publish bridge. Raises with the explicit fetch command when the
-    component is not cached (the no-implicit-network invariant, design §3.2).
+    Reads this environment's pinned revision, else the repo's cached ``refs/main``, from the components cache — whether
+    it got there via an explicit hub fetch or the local-publish bridge. A pinned revision that is no longer cached is
+    refused, never replaced by ``main``. The first such resolution binds the process: if another process then moves the
+    ref or the pin, this one keeps its snapshot and warns, until it pulls, unpins or names a ``revision`` itself.
+    Raises with the explicit fetch command when the component is not cached (the no-implicit-network invariant,
+    design §3.2).
 
     A local-publish snapshot and a Hub revision are indistinguishable to a caller at the moment it matters, and
     the local one wins whenever it was written last: a verification of a publish once loaded days-old code that
@@ -550,6 +602,13 @@ def resolve_component_manifest(
         ref = repo_dir / "refs" / "main"
         if pinned and pinned in cached:
             revision = pinned  # the pin beats `main`: a republish cannot change what a pinned environment loads
+        elif pinned:
+            raise ComponentPinEvictedError(
+                f"Component {repo_id!r} is pinned to revision {pinned[:12]}, which is no longer cached ({root}); "
+                "refusing to substitute another revision for a pinned one. Restore it with "
+                f"interpretune.hub.pull({repo_id!r}, revision={pinned!r}) or release the pin with "
+                f"interpretune.hub.unpin({repo_id!r})."
+            )
         elif ref.is_file():
             revision = ref.read_text(encoding="utf-8").strip()
         elif cached:
@@ -568,6 +627,7 @@ def resolve_component_manifest(
                 f"Component {repo_id!r} is not in the local cache ({root}). Fetch it explicitly first: "
                 f"interpretune.hub.pull({repo_id!r}) — local resolution never performs implicit network access."
             )
+        revision = _bound_in_process(repo_id, revision, cached, cache_dir)
     if is_local_revision(revision):
         hub_revisions = _hub_snapshots(repo_dir)
         if require_hub:
@@ -723,6 +783,7 @@ def local_publish(
             shutil.copytree(build, snapshot)
         (repo_dir / "refs").mkdir(parents=True, exist_ok=True)
         (repo_dir / "refs" / "main").write_text(revision, encoding="utf-8")
+    _resolved_in_process.pop(_process_key(repo_id, cache_dir), None)
     return revision
 
 

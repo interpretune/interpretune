@@ -14,7 +14,7 @@ from huggingface_hub import scan_cache_dir
 
 from interpretune.hub.cache import _get_latest_revision, parse_hub_cache_path
 from interpretune.hub.manifest import IT_COMPONENT_MANIFEST
-from interpretune.hub.pins import read_op_pin
+from interpretune.hub.pins import read_pin
 from interpretune.hub.trust import IT_TRUST_REMOTE_CODE_ENV_VAR, remote_code_trust, remote_code_trusted
 from interpretune.analysis.ops.compiler.load_policy import OpLoadError, op_load_failure
 
@@ -269,7 +269,7 @@ class OpDefinitionsCacheManager:
                 # or broken. Binding is STRICT -- a pinned revision that is no longer cached (or
                 # cached without its manifest) is refused with the restore/release gesture, never
                 # silently substituted with whatever `main` moved to.
-                pin = read_op_pin(repo.repo_id, cache_root=hub_cache_path)
+                pin = read_pin(repo.repo_id, hub_cache_path)
                 if pin is not None:
                     pinned = next((rev for rev in repo.revisions if rev.commit_hash == pin["commit"]), None)
                     if pinned is not None and (pinned.snapshot_path / IT_COMPONENT_MANIFEST).is_file():

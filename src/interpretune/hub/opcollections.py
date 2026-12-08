@@ -155,12 +155,12 @@ def _record_or_report_pin(repo_id: str, revision: str | None, commit: str, cache
     revision from now on, beating ``refs/main``, until the pin is moved (re-pull at another
     revision) or released (``it.hub.unpin_ops``). See ``interpretune.hub.pins``.
     """
-    from interpretune.hub.pins import read_op_pin, record_op_pin
+    from interpretune.hub.pins import read_pin, record_pin
 
     if revision is not None and revision != "main":
-        record_op_pin(repo_id, commit, requested_revision=revision, cache_root=cache_root)
+        record_pin(repo_id, commit, requested_revision=revision, cache_root=cache_root)
         return
-    pin = read_op_pin(repo_id, cache_root=cache_root)
+    pin = read_pin(repo_id, cache_root)
     if pin is not None and pin["commit"] != commit:
         from interpretune.utils.logging import rank_zero_warn
 

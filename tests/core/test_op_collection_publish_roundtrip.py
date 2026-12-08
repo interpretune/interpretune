@@ -284,7 +284,7 @@ class TestThePinnedImplementationIsTheOneExecuted:
     REPUBLISHED = _fresh_revision()
 
     def _two_revisions(self, published_tree, tmp_path, monkeypatch) -> AnalysisOpDispatcher:
-        from interpretune.hub.pins import record_op_pin
+        from interpretune.hub.pins import record_pin
 
         hub_cache = tmp_path / "hub"
         repo_dir = hub_cache / f"models--{REPO_ID.replace('/', '--')}"
@@ -298,7 +298,7 @@ class TestThePinnedImplementationIsTheOneExecuted:
         refs = repo_dir / "refs"
         refs.mkdir()
         (refs / "main").write_text(self.REPUBLISHED, encoding="utf-8")
-        record_op_pin(REPO_ID, self.PINNED, self.PINNED, cache_root=hub_cache)
+        record_pin(REPO_ID, self.PINNED, self.PINNED, cache_root=hub_cache)
         monkeypatch.setattr("interpretune.analysis.IT_ANALYSIS_HUB_CACHE", hub_cache)
         monkeypatch.setattr(dispatcher_module, "IT_ANALYSIS_HUB_CACHE", hub_cache)
         monkeypatch.setattr("interpretune.analysis.IT_ANALYSIS_OP_PATHS", [])

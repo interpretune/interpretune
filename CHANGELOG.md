@@ -563,6 +563,13 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/). 
 
 ### Fixed
 
+- A Hub component's or op collection's revision pin belongs to the environment that recorded it, not to the cache every environment of a user shares ([#1288](https://github.com/interpretune/interpretune/issues/1288)). One environment's pinned pull used to re-point every other environment, and a long job could switch to another snapshot partway through.
+  - Pins are kept per environment (`sys.prefix`), or per set named by the new `IT_HUB_PIN_SET`. A pin recorded for the whole cache by an earlier version is the default until an environment pins or releases that repo itself. Moving a pin warns, naming both commits.
+  - A process keeps the component snapshot it first resolved when another process moves `refs/main` or the pin, and warns. It switches when it pulls or unpins the component itself, or names a revision.
+  - A component pinned to a revision that is no longer cached is refused (`ComponentPinEvictedError`), as op collections already were. It used to load `refs/main`.
+  - `pull_experiment` without a revision no longer records a pin.
+  - In `interpretune.hub.pins`, `record_op_pin`, `read_op_pin`, `clear_op_pin`, `list_op_pins`, `op_pins_dir` and `OpPinError` are `record_pin`, `read_pin`, `clear_pin`, `list_pins`, `pins_dir` and `PinError`.
+
 - Circuit-tracer attribution under placement `tp` gives one device's graphs on accelerators when `max_feature_nodes` is below a prompt's active features ([#1342](https://github.com/interpretune/interpretune/issues/1342)). Each rank ranked the features from its own rounding and the ranks attributed different ones in a shared backward pass, so graphs were wrong or the run stopped with "Failed to converge". Every rank now takes the first rank's ranking. An nnsight replacement model is also placed whole on the requested device, and a bare `cuda` is the rank's own accelerator under a distributed launcher. Graphs computed this way before should be recomputed.
 
 - `shard_latents` no longer holds every transcoder whole for the length of an attribution, unless the transcoders have a skip connection ([#1343](https://github.com/interpretune/interpretune/issues/1343)).
