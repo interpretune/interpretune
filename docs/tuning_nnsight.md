@@ -68,5 +68,3 @@ A tensor returned on the meta device is refused: an NDIF key without the trusted
 model, so such a chunk trained nothing. The mode is tested in process, through nnsight's local simulation, and in a
 separate process that holds its own copy of the model and returns only the saved values; it has not yet been run
 against NDIF itself.
-
-Concrete example usage for this adapter is to come; it is tracked in [interpretune#812](https://github.com/interpretune/interpretune/issues/812).
