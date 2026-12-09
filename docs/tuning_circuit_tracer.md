@@ -93,5 +93,3 @@ Without a rank, lazily loaded weights are left out of the view, and building the
 model's MLPs, per layer, over chunks of MLP inputs and outputs: the fraction of variance unexplained, the mean number
 of active features per position ($L_0$), and the counts of dead and dense features. These are the measures
 [interpretune#709](https://github.com/interpretune/interpretune/issues/709) reads before and after fine-tuning.
-
-Concrete example usage for this adapter is to come; it is tracked in [interpretune#812](https://github.com/interpretune/interpretune/issues/812).
