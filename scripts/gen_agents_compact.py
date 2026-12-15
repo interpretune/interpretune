@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Generate the compact root AGENTS.md from the full text.
 
-`.agents/reference/AGENTS.full.md` is the canonical text (Claude Code reads it through CLAUDE.md). Agent harnesses
-that cap how much instruction text they load (Muse Code: 64 KiB across all instruction files) read the root
-`AGENTS.md`, which is generated here: every `## ` section of the full file is copied verbatim except the ones that
+`.agents/reference/AGENTS.full.md` is the canonical text, read on demand. Every agent harness loads the root
+`AGENTS.md` at the start of each session (Claude Code through CLAUDE.md; Muse Code caps all instruction files at
+64 KiB), and it is generated here: every `## ` section of the full file is copied verbatim except the ones that
 have a stand-in in `.agents/reference/agents_compact_sections.md`.
 
     python scripts/gen_agents_compact.py                 write AGENTS.md
