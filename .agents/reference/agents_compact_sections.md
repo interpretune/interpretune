@@ -233,6 +233,8 @@ files you touched. The skill is vendored: corrections go upstream.
 - **A build in `notStarted` is normally waiting for approval.** Check the approval state before touching the runner, the
   agent or the pool stanza (a build can show the `Azure Pipelines` pool and still use the self-hosted one). Recovering the
   agent is the operator's task, never a contributor checkout's.
+- The approval gate can be driven from the shell. Who may approve, the tooling and the host's recovery steps are in the
+  maintainer's local, uncommitted instructions: read those before approving, re-running or cancelling a gated build.
 - A PR gate runs only the GPU tests its change selects (`tests/gpu_ci/areas.yaml`); the full set runs on a `run_all` path,
   with the `ci:gpu-full` label, or with `mode=full`. A GPU test that only a scheduled run caught means the area map needs
   a fix.
